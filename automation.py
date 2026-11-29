@@ -41,6 +41,7 @@ class ScanResult:
     claim_buttons: tuple[Match, ...] = ()
     enter_battle_buttons: tuple[Match, ...] = ()
     ok_anywhere_buttons: tuple[Match, ...] = ()
+    green_button_candidates: tuple[Match, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -627,7 +628,13 @@ class GameScreenRecognizer:
         if any(token.startswith(("забрат", "забер")) for token in tokens):
             return True
         compact = "".join(tokens)
-        return SequenceMatcher(None, compact, "забрать").ratio() >= 0.76
+        return (
+            SequenceMatcher(None, compact, "забрать").ratio() >= 0.62
+            or any(
+                SequenceMatcher(None, token, "забрать").ratio() >= 0.62
+                for token in tokens
+            )
+        )
 
     @classmethod
     def _is_enter_battle_line(cls, value: str) -> bool:
@@ -703,23 +710,76 @@ class GameScreenRecognizer:
         return ()
 
     @staticmethod
+    def _claim_matches_from_ocr_data(data, scale: float) -> list[Match]:
+        from difflib import SequenceMatcher
+
+        groups: dict[tuple[int, int, int], list[int]] = {}
+        for i, raw in enumerate(data.get("text", [])):
+            token = (raw or "").strip()
+            if not token:
+                continue
+            key = (
+                int(data["block_num"][i]),
+                int(data["par_num"][i]),
+                int(data["line_num"][i]),
+            )
+            groups.setdefault(key, []).append(i)
+
+        matches: list[Match] = []
+        for indices in groups.values():
+            line = " ".join((data["text"][i] or "").strip() for i in indices)
+            normalized = GameScreenRecognizer._normalize(line)
+            compact = "".join(normalized.split())
+            close_match = (
+                compact.startswith("забрат")
+                or compact.startswith("забер")
+                or SequenceMatcher(None, compact, "забрать").ratio() >= 0.62
+            )
+            if not close_match:
+                continue
+
+            left = min(int(data["left"][i]) for i in indices)
+            top = min(int(data["top"][i]) for i in indices)
+            right = max(int(data["left"][i]) + int(data["width"][i]) for i in indices)
+            bottom = max(int(data["top"][i]) + int(data["height"][i]) for i in indices)
+            confidences = []
+            for i in indices:
+                try:
+                    value = float(data["conf"][i])
+                    if value >= 0:
+                        confidences.append(value)
+                except (TypeError, ValueError):
+                    pass
+            score = sum(confidences) / max(1, len(confidences)) / 100.0
+            matches.append(Match(
+                round(left / scale),
+                round(top / scale),
+                max(1, round((right - left) / scale)),
+                max(1, round((bottom - top) / scale)),
+                max(0.0, min(1.0, score)),
+            ))
+        return matches
+
+    @staticmethod
     def _find_claim_button(
+        screenshot,
         green_buttons: tuple[Match, ...],
         text_matches: tuple[Match, ...],
     ) -> tuple[Match, ...]:
+        width, height = screenshot.size
         candidates = [
             button for button in green_buttons
-            if button.width >= 45
-            and button.height >= 18
-            and 1.8 <= button.width / max(1, button.height) <= 5.5
+            if button.width >= max(45, width * 0.045)
+            and button.height >= max(18, height * 0.022)
+            and 1.6 <= button.width / max(1, button.height) <= 6.0
         ]
 
         matched: list[tuple[Match, Match]] = []
         for text_match in text_matches:
             tx, ty = text_match.center
             for button in candidates:
-                margin_x = max(8, int(button.width * 0.18))
-                margin_y = max(6, int(button.height * 0.32))
+                margin_x = max(12, int(button.width * 0.22))
+                margin_y = max(9, int(button.height * 0.38))
                 if (
                     button.x - margin_x <= tx <= button.x + button.width + margin_x
                     and button.y - margin_y <= ty <= button.y + button.height + margin_y
@@ -736,31 +796,60 @@ class GameScreenRecognizer:
                 ),
             )
             logging.info(
-                "Claim text matched green reward button; selected outer button bounds="
-                "(%s,%s,%s,%s), text_center=%s, matching_contours=%s",
+                "Claim matched green button: button=(%s,%s,%s,%s), text=%s, "
+                "text_matches=%s, green_candidates=%s",
                 selected_button.x, selected_button.y,
                 selected_button.width, selected_button.height,
-                selected_text.center, len(matched),
+                selected_text.center, len(text_matches), len(candidates),
             )
             return (selected_button,)
 
         if len(text_matches) == 1:
             selected = text_matches[0]
             logging.warning(
-                "No green contour matched Claim; clicking the unique OCR label inside the button: "
+                "Claim OCR found one unique label; clicking its center: "
                 "bounds=(%s,%s,%s,%s)",
                 selected.x, selected.y, selected.width, selected.height,
             )
             return (selected,)
 
+        target_x = width * 0.635
+        target_y = height * 0.692
+        modal_candidates = [
+            button for button in candidates
+            if width * 0.48 <= button.center[0] <= width * 0.80
+            and height * 0.54 <= button.center[1] <= height * 0.84
+        ]
+        if modal_candidates:
+            modal_candidates.sort(
+                key=lambda button: (
+                    abs(button.center[0] - target_x) / max(1, width)
+                    + abs(button.center[1] - target_y) / max(1, height)
+                )
+            )
+            selected = modal_candidates[0]
+            distance = (
+                abs(selected.center[0] - target_x) / max(1, width)
+                + abs(selected.center[1] - target_y) / max(1, height)
+            )
+            if distance <= 0.13:
+                logging.warning(
+                    "Claim text not recognized; using green button in reward dialog area: "
+                    "bounds=(%s,%s,%s,%s), distance=%.4f, candidates=%s",
+                    selected.x, selected.y, selected.width, selected.height,
+                    distance, len(modal_candidates),
+                )
+                return (selected,)
+
         logging.warning(
-            "No unique Claim target; text=%s green_buttons=%s",
+            "Claim target not found: OCR=%s green=%s modal_green=%s",
             [(m.x, m.y, m.width, m.height) for m in text_matches],
             [(m.x, m.y, m.width, m.height) for m in candidates],
+            [(m.x, m.y, m.width, m.height) for m in modal_candidates],
         )
         return ()
 
-    def _ocr(self, screenshot) -> tuple[
+    def _ocr(self, screenshot, detect_claim: bool = False) -> tuple[
         dict[str, tuple[Match, ...]],
         tuple[Match, ...],
         tuple[Match, ...],
@@ -882,6 +971,31 @@ class GameScreenRecognizer:
 
         if not ok_buttons:
             ok_buttons.extend(self._ok_matches_from_ocr_data(data, scale))
+
+        if detect_claim and not claim_buttons:
+            for page_mode in (6, 12):
+                try:
+                    claim_data = self._pytesseract.image_to_data(
+                        working,
+                        lang="rus+eng" if "eng" in self._available_languages else "rus",
+                        config=(
+                            f"{self._tessdata_config} --oem 1 --psm {page_mode} "
+                            "-c preserve_interword_spaces=1"
+                        ).strip(),
+                        output_type=pytesseract.Output.DICT,
+                    )
+                    claim_matches = self._claim_matches_from_ocr_data(claim_data, scale)
+                    if claim_matches:
+                        claim_buttons.extend(claim_matches)
+                        logging.info(
+                            "Claim found by fallback OCR psm=%s: %s",
+                            page_mode,
+                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                             for m in claim_matches],
+                        )
+                        break
+                except Exception:
+                    logging.exception("Fallback OCR for Claim failed; psm=%s", page_mode)
 
         if not ok_buttons:
             for page_mode in (6, 12):
@@ -1192,11 +1306,11 @@ class GameScreenRecognizer:
             )
         return ()
 
-    def scan(self, screenshot) -> ScanResult:
+    def scan(self, screenshot, detect_claim: bool = False) -> ScanResult:
         (
             elements, auto_battle_text, ok_text_matches,
             activate_buttons, claim_buttons, enter_battle_text_matches,
-        ) = self._ocr(screenshot)
+        ) = self._ocr(screenshot, detect_claim=detect_claim)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
@@ -1210,8 +1324,9 @@ class GameScreenRecognizer:
         ok_anywhere_buttons = self._find_ok_button_anywhere(
             raw_buttons, ok_text_matches
         )
+        claim_text_matches = tuple(claim_buttons)
         claim_buttons = self._find_claim_button(
-            raw_buttons, claim_buttons
+            screenshot, raw_buttons, claim_text_matches
         )
 
 
@@ -1232,7 +1347,7 @@ class GameScreenRecognizer:
         return ScanResult(
             tuple(buttons), elements, screenshot.size,
             auto_battle_buttons, ok_buttons, activate_buttons, claim_buttons,
-            enter_battle_buttons, ok_anywhere_buttons,
+            enter_battle_buttons, ok_anywhere_buttons, raw_buttons,
         )
 
 def choose_decision(result: ScanResult, order: Iterable[str],
@@ -1943,6 +2058,12 @@ class DungeonAutomation:
                     outline="#59E0C2", width=4,
                 )
                 draw.text((match.x, max(0, match.y - 20)), f"REWARD OK {index}", fill="#59E0C2")
+            for index, match in enumerate(result.green_button_candidates, start=1):
+                draw.rectangle(
+                    (match.x, match.y, match.x + match.width, match.y + match.height),
+                    outline="#B7FF35", width=2,
+                )
+                draw.text((match.x, max(0, match.y - 16)), f"GREEN {index}", fill="#B7FF35")
             if target is not None:
                 x, y = target
 
@@ -2103,7 +2224,13 @@ class DungeonAutomation:
                         screenshot = pyautogui.screenshot()
                         screen_size = tuple(pyautogui.size())
 
-                    result = self.recognizer.scan(screenshot)
+                    detect_claim = (
+                        self._auto_battle_pending
+                        and self._auto_battle_stage == "claim"
+                    )
+                    result = self.recognizer.scan(
+                        screenshot, detect_claim=detect_claim
+                    )
                     logging.info(
                         "Screen scan: frame=%sx%s logical_screen=%s target_display=%s attack_buttons=%s elements=%s",
                         screenshot.width, screenshot.height, screen_size,
@@ -2430,7 +2557,9 @@ class DungeonAutomation:
                                     "После пятого боя не появилась кнопка «Забрать» "
                                     f"за 30 секунд. Диагностика: {debug_path}"
                                 )
-                            self.on_status("Ищу «Забрать» по всему экрану…")
+                            self.on_status(
+                                "Ищу «Забрать»: проверяю текст и зелёную кнопку в окне награды…"
+                            )
                             continue
 
                         raise RuntimeError(f"Неизвестный этап автоматизации: {stage}")
