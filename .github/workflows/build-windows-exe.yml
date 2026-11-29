@@ -48,16 +48,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path package | Out-Null
           Copy-Item -Recurse -Force dist/ChaosElements package/ChaosElements
           Copy-Item -Force install_ocr_windows.bat, install_ocr_windows.ps1 package/
-          @'
-          Chaos Elements — Windows x64
-
-          1. Распакуйте весь архив в отдельную папку.
-          2. Один раз запустите install_ocr_windows.bat и дождитесь установки Tesseract OCR с русским языковым пакетом.
-          3. Запускайте ChaosElements/ChaosElements.exe.
-
-          Не перемещайте отдельный EXE из папки ChaosElements: рядом находятся необходимые библиотеки приложения.
-          Настройки и журналы сохраняются в профиле пользователя Windows.
-          @' | Set-Content -Encoding UTF8 package/README_WINDOWS.txt
+          @(
+            'Chaos Elements — Windows x64'
+            ''
+            '1. Распакуйте весь архив в отдельную папку.'
+            '2. Один раз запустите install_ocr_windows.bat и дождитесь установки Tesseract OCR с русским языковым пакетом.'
+            '3. Запускайте ChaosElements/ChaosElements.exe.'
+            ''
+            'Не перемещайте отдельный EXE из папки ChaosElements: рядом находятся необходимые библиотеки приложения.'
+            'Настройки и журналы сохраняются в профиле пользователя Windows.'
+          ) | Set-Content -Encoding UTF8 package/README_WINDOWS.txt
           Compress-Archive -Path package/* -DestinationPath ChaosElements_Windows_x64.zip -Force
 
       - name: Upload Windows build
