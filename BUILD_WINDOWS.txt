@@ -1,0 +1,2 @@
+Windows build workflow: .github/workflows/build-windows-exe.yml
+This branch is for producing a Windows x64 package from the repository's Python sources. It does not modify main.
