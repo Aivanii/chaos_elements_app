@@ -52,6 +52,10 @@ class Decision:
     button_count: int
 
 
+class StopPhraseDetected(Exception):
+    """Raised when the emergency stop phrase is visible anywhere on screen."""
+
+
 class MacMainDisplayController:
 
 
@@ -761,6 +765,39 @@ class GameScreenRecognizer:
             ))
         return matches
 
+    @classmethod
+    def _contains_emergency_stop_phrase(cls, data) -> bool:
+        """Check all OCR text from the full-screen frame, including low-confidence words."""
+        from difflib import SequenceMatcher
+
+        lines: dict[tuple[int, int, int], list[str]] = {}
+        texts = data.get("text", [])
+        for index, raw in enumerate(texts):
+            token = cls._normalize(raw or "").replace(" ", "")
+            if not token:
+                continue
+            key = (
+                int(data["block_num"][index]),
+                int(data["par_num"][index]),
+                int(data["line_num"][index]),
+            )
+            lines.setdefault(key, []).append(token)
+
+        target = "мертв"
+        for tokens in lines.values():
+            compact = "".join(tokens)
+            if target in compact:
+                return True
+
+            # Tesseract can confuse one glyph or attach punctuation/extra glyphs.
+            for length in (4, 5, 6):
+                for start in range(max(0, len(compact) - length + 1)):
+                    candidate = compact[start:start + length]
+                    if SequenceMatcher(None, candidate, target).ratio() >= 0.8:
+                        return True
+
+        return False
+
     @staticmethod
     def _find_claim_button(
         screenshot,
@@ -902,6 +939,11 @@ class GameScreenRecognizer:
             output_type=pytesseract.Output.DICT,
         )
 
+        if self._contains_emergency_stop_phrase(data):
+            logging.warning(
+                "Emergency stop phrase detected on screen; stopping automation before any further action"
+            )
+            raise StopPhraseDetected("На экране обнаружено слово «МЁРТВ»")
 
         groups: dict[tuple[int, int, int], list[int]] = {}
         count = len(data.get("text", []))
@@ -2687,6 +2729,13 @@ class DungeonAutomation:
                         "Attack selected; auto-battle search scheduled after %.3f seconds",
                         auto_battle_delay,
                     )
+                except StopPhraseDetected as exc:
+                    message = f"{exc}. Автоматизация полностью остановлена."
+                    logging.warning(message)
+                    self.stop()
+                    self.on_status(message)
+                    self.on_state("stopped")
+                    break
                 except Exception as exc:
                     logging.exception("Screen capture, OCR, or input action failed")
                     self._paused.set()
