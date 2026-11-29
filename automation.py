@@ -702,6 +702,60 @@ class GameScreenRecognizer:
         )
         return ()
 
+    @staticmethod
+    def _find_claim_button(
+        green_buttons: tuple[Match, ...],
+        text_matches: tuple[Match, ...],
+    ) -> tuple[Match, ...]:
+        candidates = [
+            button for button in green_buttons
+            if button.width >= 45
+            and button.height >= 18
+            and 1.8 <= button.width / max(1, button.height) <= 5.5
+        ]
+
+        matched = []
+        for button in candidates:
+            margin_x = max(8, int(button.width * 0.16))
+            margin_y = max(6, int(button.height * 0.28))
+            if any(
+                button.x - margin_x <= text.center[0] <= button.x + button.width + margin_x
+                and button.y - margin_y <= text.center[1] <= button.y + button.height + margin_y
+                for text in text_matches
+            ):
+                matched.append(button)
+
+        if len(matched) == 1:
+            selected = matched[0]
+            logging.info(
+                "Claim text matched green reward button: bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        if len(matched) > 1:
+            logging.warning(
+                "Several green buttons match Claim text; refusing ambiguous click: %s",
+                [(m.x, m.y, m.width, m.height) for m in matched],
+            )
+            return ()
+
+        if len(text_matches) == 1:
+            logging.warning(
+                "No green contour matched Claim; using unique OCR text as fallback: "
+                "bounds=(%s,%s,%s,%s)",
+                text_matches[0].x, text_matches[0].y,
+                text_matches[0].width, text_matches[0].height,
+            )
+            return (text_matches[0],)
+
+        logging.warning(
+            "No unique Claim target; text=%s green_buttons=%s",
+            [(m.x, m.y, m.width, m.height) for m in text_matches],
+            [(m.x, m.y, m.width, m.height) for m in candidates],
+        )
+        return ()
+
     def _ocr(self, screenshot) -> tuple[
         dict[str, tuple[Match, ...]],
         tuple[Match, ...],
@@ -1151,6 +1205,9 @@ class GameScreenRecognizer:
         )
         ok_anywhere_buttons = self._find_ok_button_anywhere(
             raw_buttons, ok_text_matches
+        )
+        claim_buttons = self._find_claim_button(
+            raw_buttons, claim_buttons
         )
 
 
@@ -2094,8 +2151,37 @@ class DungeonAutomation:
 
                         if stage == "enter_battle":
                             if result.enter_battle_buttons:
+                                self.on_status(
+                                    "«В бой!» обнаружена • жду 1 секунду и обновляю снимок"
+                                )
+                                if self._stop.wait(1.0) or self._paused.is_set():
+                                    continue
+
+                                if mac_display is not None:
+                                    screenshot = mac_display.capture()
+                                else:
+                                    assert pyautogui is not None
+                                    screenshot = pyautogui.screenshot()
+
+                                result = self.recognizer.scan(screenshot)
+                                if not result.enter_battle_buttons:
+                                    logging.info(
+                                        "В бой! moved or disappeared during the 1-second settle; "
+                                        "waiting for a fresh detection"
+                                    )
+                                    self.on_status(
+                                        "Обновляю поиск «В бой!» после задержки"
+                                    )
+                                    continue
+
                                 enter_button = result.enter_battle_buttons[0]
-                                self.on_status("Найдена кнопка «В бой!»")
+                                logging.info(
+                                    "Fresh В бой! frame captured after 1-second delay; "
+                                    "selected bounds=(%s,%s,%s,%s)",
+                                    enter_button.x, enter_button.y,
+                                    enter_button.width, enter_button.height,
+                                )
+                                self.on_status("Найдена кнопка «В бой!» на свежем снимке")
                                 self._move_and_click(
                                     screenshot=screenshot,
                                     result=result,
