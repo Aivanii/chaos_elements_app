@@ -2259,6 +2259,13 @@ class DungeonAutomation:
                     result = self.recognizer.scan(
                         screenshot, detect_claim=detect_claim
                     )
+                    if (
+                        detect_claim
+                        and self._auto_battle_due_at is not None
+                        and time.monotonic() >= self._auto_battle_due_at
+                    ):
+                        self._auto_battle_due_at = None
+                        logging.info("Initial Claim screenshot completed after the 1-second delay")
                     logging.info(
                         "Screen scan: frame=%sx%s logical_screen=%s target_display=%s attack_buttons=%s elements=%s",
                         screenshot.width, screenshot.height, screen_size,
@@ -2521,9 +2528,14 @@ class DungeonAutomation:
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
                                 self._auto_battle_stage = "claim"
-                                self._auto_battle_deadline = time.monotonic() + 30.0
-                                logging.info("Activate clicked; waiting for Claim")
-                                self.on_status("«Активировать» нажато • ищу «Забрать»")
+                                self._auto_battle_due_at = time.monotonic() + 1.0
+                                self._auto_battle_deadline = time.monotonic() + 31.0
+                                logging.info(
+                                    "Activate clicked; waiting 1 second before the first Claim screenshot"
+                                )
+                                self.on_status(
+                                    "«Активировать» нажато • жду 1 секунду перед снимком «Забрать»"
+                                )
                                 continue
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
