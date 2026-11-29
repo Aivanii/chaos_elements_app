@@ -2618,7 +2618,7 @@ class DungeonAutomation:
                                             + abs(item.center[1] - claim_button.center[1])
                                         ),
                                     )
-                                    stable_signature = (claim_text.center, claim_button.center)
+                                    stable_signature = (claim_text.center,)
                                 else:
                                     stable_signature = None
 
