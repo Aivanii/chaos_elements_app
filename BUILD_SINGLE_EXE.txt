@@ -1,0 +1,1 @@
+Rebuild as a genuine one-file executable.
