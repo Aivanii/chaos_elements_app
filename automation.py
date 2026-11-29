@@ -714,40 +714,44 @@ class GameScreenRecognizer:
             and 1.8 <= button.width / max(1, button.height) <= 5.5
         ]
 
-        matched = []
-        for button in candidates:
-            margin_x = max(8, int(button.width * 0.16))
-            margin_y = max(6, int(button.height * 0.28))
-            if any(
-                button.x - margin_x <= text.center[0] <= button.x + button.width + margin_x
-                and button.y - margin_y <= text.center[1] <= button.y + button.height + margin_y
-                for text in text_matches
-            ):
-                matched.append(button)
+        matched: list[tuple[Match, Match]] = []
+        for text_match in text_matches:
+            tx, ty = text_match.center
+            for button in candidates:
+                margin_x = max(8, int(button.width * 0.18))
+                margin_y = max(6, int(button.height * 0.32))
+                if (
+                    button.x - margin_x <= tx <= button.x + button.width + margin_x
+                    and button.y - margin_y <= ty <= button.y + button.height + margin_y
+                ):
+                    matched.append((button, text_match))
 
-        if len(matched) == 1:
-            selected = matched[0]
+        if matched:
+            selected_button, selected_text = max(
+                matched,
+                key=lambda pair: (
+                    pair[0].width * pair[0].height,
+                    -abs(pair[0].center[0] - pair[1].center[0])
+                    -abs(pair[0].center[1] - pair[1].center[1]),
+                ),
+            )
             logging.info(
-                "Claim text matched green reward button: bounds=(%s,%s,%s,%s)",
+                "Claim text matched green reward button; selected outer button bounds="
+                "(%s,%s,%s,%s), text_center=%s, matching_contours=%s",
+                selected_button.x, selected_button.y,
+                selected_button.width, selected_button.height,
+                selected_text.center, len(matched),
+            )
+            return (selected_button,)
+
+        if len(text_matches) == 1:
+            selected = text_matches[0]
+            logging.warning(
+                "No green contour matched Claim; clicking the unique OCR label inside the button: "
+                "bounds=(%s,%s,%s,%s)",
                 selected.x, selected.y, selected.width, selected.height,
             )
             return (selected,)
-
-        if len(matched) > 1:
-            logging.warning(
-                "Several green buttons match Claim text; refusing ambiguous click: %s",
-                [(m.x, m.y, m.width, m.height) for m in matched],
-            )
-            return ()
-
-        if len(text_matches) == 1:
-            logging.warning(
-                "No green contour matched Claim; using unique OCR text as fallback: "
-                "bounds=(%s,%s,%s,%s)",
-                text_matches[0].x, text_matches[0].y,
-                text_matches[0].width, text_matches[0].height,
-            )
-            return (text_matches[0],)
 
         logging.warning(
             "No unique Claim target; text=%s green_buttons=%s",
