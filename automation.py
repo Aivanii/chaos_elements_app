@@ -509,6 +509,103 @@ class GameScreenRecognizer:
         )
 
     @classmethod
+    def _ok_matches_from_ocr_data(cls, data, scale: float) -> list[Match]:
+        groups: dict[tuple[int, int, int], list[int]] = {}
+        count = len(data.get("text", []))
+        glyphs: list[tuple[str, int, int, int, int, float]] = []
+
+        for i in range(count):
+            raw = (data["text"][i] or "").strip()
+            normalized = cls._normalize(raw).replace(" ", "")
+            if not normalized:
+                continue
+            try:
+                confidence = float(data["conf"][i])
+            except (TypeError, ValueError, KeyError):
+                confidence = -1.0
+
+            x = int(data["left"][i])
+            y = int(data["top"][i])
+            w = max(1, int(data["width"][i]))
+            h = max(1, int(data["height"][i]))
+
+            if normalized in {"о", "o", "0", "к", "k"}:
+                glyphs.append((normalized, x, y, w, h, confidence))
+
+            key = (
+                int(data["block_num"][i]),
+                int(data["par_num"][i]),
+                int(data["line_num"][i]),
+            )
+            groups.setdefault(key, []).append(i)
+
+        matches: list[Match] = []
+        for indices in groups.values():
+            line = " ".join((data["text"][i] or "").strip() for i in indices)
+            if not cls._is_ok_line(line):
+                continue
+
+            left = min(int(data["left"][i]) for i in indices)
+            top = min(int(data["top"][i]) for i in indices)
+            right = max(int(data["left"][i]) + int(data["width"][i]) for i in indices)
+            bottom = max(int(data["top"][i]) + int(data["height"][i]) for i in indices)
+            confidence_values = []
+            for i in indices:
+                try:
+                    value = float(data["conf"][i])
+                    if value >= 0:
+                        confidence_values.append(value)
+                except (TypeError, ValueError):
+                    pass
+            score = sum(confidence_values) / max(1, len(confidence_values)) / 100.0
+            matches.append(Match(
+                round(left / scale),
+                round(top / scale),
+                max(1, round((right - left) / scale)),
+                max(1, round((bottom - top) / scale)),
+                max(0.0, min(1.0, score)),
+            ))
+
+        o_glyphs = [g for g in glyphs if g[0] in {"о", "o", "0"}]
+        k_glyphs = [g for g in glyphs if g[0] in {"к", "k"}]
+        for first in o_glyphs:
+            _, x1, y1, w1, h1, c1 = first
+            for second in k_glyphs:
+                _, x2, y2, w2, h2, c2 = second
+                center_y1 = y1 + h1 / 2
+                center_y2 = y2 + h2 / 2
+                gap = x2 - (x1 + w1)
+                max_height = max(h1, h2)
+                if (
+                    -2 <= gap <= max(28, max_height * 1.6)
+                    and abs(center_y1 - center_y2) <= max(10, max_height * 0.55)
+                ):
+                    left = min(x1, x2)
+                    top = min(y1, y2)
+                    right = max(x1 + w1, x2 + w2)
+                    bottom = max(y1 + h1, y2 + h2)
+                    matches.append(Match(
+                        round(left / scale),
+                        round(top / scale),
+                        max(1, round((right - left) / scale)),
+                        max(1, round((bottom - top) / scale)),
+                        max(0.0, min(1.0, (max(0.0, c1) + max(0.0, c2)) / 200.0)),
+                    ))
+
+        unique: list[Match] = []
+        for match in sorted(
+            matches, key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True
+        ):
+            if any(
+                abs(match.center[0] - previous.center[0]) <= max(12, match.width * 0.55)
+                and abs(match.center[1] - previous.center[1]) <= max(10, match.height)
+                for previous in unique
+            ):
+                continue
+            unique.append(match)
+        return unique
+
+    @classmethod
     def _is_activate_line(cls, value: str) -> bool:
         from difflib import SequenceMatcher
 
@@ -640,6 +737,36 @@ class GameScreenRecognizer:
                 activate_buttons.append(match)
             if self._is_claim_line(text):
                 claim_buttons.append(match)
+
+        if not ok_buttons:
+            ok_buttons.extend(self._ok_matches_from_ocr_data(data, scale))
+
+        if not ok_buttons:
+            for page_mode in (6, 12):
+                try:
+                    fallback_data = self._pytesseract.image_to_data(
+                        working,
+                        lang="rus+eng" if "eng" in self._available_languages else "rus",
+                        config=(
+                            f"{self._tessdata_config} --oem 1 --psm {page_mode} "
+                            "-c preserve_interword_spaces=1"
+                        ).strip(),
+                        output_type=pytesseract.Output.DICT,
+                    )
+                    fallback_matches = self._ok_matches_from_ocr_data(
+                        fallback_data, scale
+                    )
+                    if fallback_matches:
+                        ok_buttons.extend(fallback_matches)
+                        logging.info(
+                            "OK found by fallback OCR psm=%s: %s",
+                            page_mode,
+                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                             for m in fallback_matches],
+                        )
+                        break
+                except Exception:
+                    logging.exception("Fallback OCR for OK failed; psm=%s", page_mode)
 
         clean_elements = {key: tuple(value) for key, value in elements.items() if value}
         auto_battle.sort(key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True)
