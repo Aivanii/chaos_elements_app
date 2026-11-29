@@ -43,7 +43,6 @@ class ScanResult:
     ok_anywhere_buttons: tuple[Match, ...] = ()
     green_button_candidates: tuple[Match, ...] = ()
     claim_text_matches: tuple[Match, ...] = ()
-    enter_battle_text_matches: tuple[Match, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -877,7 +876,6 @@ class GameScreenRecognizer:
         tuple[Match, ...],
         tuple[Match, ...],
         tuple[Match, ...],
-        tuple[Match, ...],
     ]:
         if not self.ready or self._pytesseract is None:
             raise RuntimeError(self._init_error or "Tesseract OCR недоступен")
@@ -950,7 +948,6 @@ class GameScreenRecognizer:
         activate_buttons: list[Match] = []
         claim_buttons: list[Match] = []
         enter_battle_buttons: list[Match] = []
-        enter_battle_text_matches: list[Match] = []
         for indices in groups.values():
             text = " ".join((data["text"][i] or "").strip() for i in indices)
             left = min(int(data["left"][i]) for i in indices)
@@ -991,7 +988,6 @@ class GameScreenRecognizer:
                 claim_buttons.append(match)
             if self._is_enter_battle_line(text):
                 enter_battle_buttons.append(match)
-                enter_battle_text_matches.append(match)
 
         if not ok_buttons:
             ok_buttons.extend(self._ok_matches_from_ocr_data(data, scale))
@@ -1060,9 +1056,6 @@ class GameScreenRecognizer:
         enter_battle_buttons.sort(
             key=lambda item: (item.score, item.width * item.height), reverse=True
         )
-        enter_battle_text_matches.sort(
-            key=lambda item: (item.score, item.width * item.height), reverse=True
-        )
         return (
             clean_elements,
             tuple(auto_battle),
@@ -1070,7 +1063,6 @@ class GameScreenRecognizer:
             tuple(activate_buttons),
             tuple(claim_buttons),
             tuple(enter_battle_buttons),
-            tuple(enter_battle_text_matches),
         )
 
     def _find_attack_buttons(self, screenshot) -> tuple[Match, ...]:
@@ -1337,15 +1329,14 @@ class GameScreenRecognizer:
     def scan(self, screenshot, detect_claim: bool = False) -> ScanResult:
         (
             elements, auto_battle_text, ok_text_matches,
-            activate_buttons, claim_buttons, enter_battle_buttons_text,
-            enter_battle_text_matches,
+            activate_buttons, claim_buttons, enter_battle_text_matches,
         ) = self._ocr(screenshot, detect_claim=detect_claim)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
         )
         enter_battle_buttons = self._find_enter_battle_buttons(
-            screenshot, raw_buttons, enter_battle_buttons_text
+            screenshot, raw_buttons, enter_battle_text_matches
         )
         ok_buttons = self._find_ok_button(
             screenshot, raw_buttons, ok_text_matches
@@ -1377,7 +1368,7 @@ class GameScreenRecognizer:
             tuple(buttons), elements, screenshot.size,
             auto_battle_buttons, ok_buttons, activate_buttons, claim_buttons,
             enter_battle_buttons, ok_anywhere_buttons, raw_buttons,
-            claim_text_matches, enter_battle_text_matches,
+            claim_text_matches,
         )
 
 def choose_decision(result: ScanResult, order: Iterable[str],
@@ -1713,37 +1704,6 @@ class DungeonAutomation:
         self._completed_cycles = 0
         self._auto_battle_due_at: float | None = None
         self._auto_battle_deadline: float | None = None
-        self._stable_target_stage: str | None = None
-        self._stable_target_signature: tuple[tuple[int, int], ...] | None = None
-
-    def _stable_transition_match(
-        self, stage: str, signature: tuple[tuple[int, int], ...] | None
-    ) -> bool:
-        """Return True only when the same detected text coordinates occur in two scans."""
-        if signature is None:
-            self._stable_target_stage = None
-            self._stable_target_signature = None
-            return False
-
-        if (
-            self._stable_target_stage == stage
-            and self._stable_target_signature == signature
-        ):
-            self._stable_target_stage = None
-            self._stable_target_signature = None
-            logging.info(
-                "Stable %s text coordinates confirmed in two consecutive screen scans: %s",
-                stage, signature,
-            )
-            return True
-
-        self._stable_target_stage = stage
-        self._stable_target_signature = signature
-        logging.info(
-            "%s text first seen or moved; waiting for the next screen scan at same coordinates: %s",
-            stage, signature,
-        )
-        return False
 
     @property
     def running(self) -> bool:
@@ -1802,8 +1762,6 @@ class DungeonAutomation:
             self._completed_cycles = 0
             self._auto_battle_due_at = None
             self._auto_battle_deadline = None
-            self._stable_target_stage = None
-            self._stable_target_signature = None
 
         logging.info("Starting automation; global toggle hotkey: %s", self.hotkey)
         if not self.enable_hotkey():
@@ -1852,8 +1810,6 @@ class DungeonAutomation:
         self._auto_battle_stage = None
         self._auto_battle_due_at = None
         self._auto_battle_deadline = None
-        self._stable_target_stage = None
-        self._stable_target_signature = None
         with self._lock:
             was_running = self._running
             self._running = False
@@ -2257,11 +2213,7 @@ class DungeonAutomation:
 
                 now = time.monotonic()
                 if self._auto_battle_pending:
-                    if self._auto_battle_stage in ("enter_battle", "claim"):
-                        delay = 0.20
-                        if self._auto_battle_due_at and now < self._auto_battle_due_at:
-                            delay = max(delay, self._auto_battle_due_at - now)
-                    elif self._auto_battle_due_at and now < self._auto_battle_due_at:
+                    if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
                         delay = random.uniform(0.02, 0.05)
@@ -2364,31 +2316,38 @@ class DungeonAutomation:
                         stage = self._auto_battle_stage or "auto"
 
                         if stage == "enter_battle":
-                            if result.enter_battle_buttons and result.enter_battle_text_matches:
-                                enter_button = max(
-                                    result.enter_battle_buttons,
-                                    key=lambda item: (item.score, item.width * item.height),
+                            if result.enter_battle_buttons:
+                                self.on_status(
+                                    "«В бой!» обнаружена • жду 1 секунду и обновляю снимок"
                                 )
-                                enter_text = min(
-                                    result.enter_battle_text_matches,
-                                    key=lambda item: (
-                                        abs(item.center[0] - enter_button.center[0])
-                                        + abs(item.center[1] - enter_button.center[1])
-                                    ),
-                                )
-                                stable_signature = (enter_text.center,)
-                                if not self._stable_transition_match("enter_battle", stable_signature):
+                                if self._stop.wait(1.0) or self._paused.is_set():
+                                    continue
+
+                                if mac_display is not None:
+                                    screenshot = mac_display.capture()
+                                else:
+                                    assert pyautogui is not None
+                                    screenshot = pyautogui.screenshot()
+
+                                result = self.recognizer.scan(screenshot)
+                                if not result.enter_battle_buttons:
+                                    logging.info(
+                                        "В бой! moved or disappeared during the 1-second settle; "
+                                        "waiting for a fresh detection"
+                                    )
                                     self.on_status(
-                                        "«В бой!» обнаружена • проверяю те же координаты через 200 мс"
+                                        "Обновляю поиск «В бой!» после задержки"
                                     )
                                     continue
 
+                                enter_button = result.enter_battle_buttons[0]
                                 logging.info(
-                                    "В бой! text coordinates stable; clicking target bounds=(%s,%s,%s,%s)",
+                                    "Fresh В бой! frame captured after 1-second delay; "
+                                    "selected bounds=(%s,%s,%s,%s)",
                                     enter_button.x, enter_button.y,
                                     enter_button.width, enter_button.height,
                                 )
-                                self.on_status("«В бой!» на тех же координатах • нажимаю")
+                                self.on_status("Найдена кнопка «В бой!» на свежем снимке")
                                 self._move_and_click(
                                     screenshot=screenshot,
                                     result=result,
@@ -2410,8 +2369,6 @@ class DungeonAutomation:
                                 logging.info("Enter battle button clicked; searching for dungeon choices")
                                 self.on_status("«В бой!» нажато • ищу варианты «Напасть»")
                                 continue
-                            else:
-                                self._stable_transition_match("enter_battle", None)
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
                                 debug_path = self._save_scan_debug(screenshot, result)
@@ -2571,15 +2528,13 @@ class DungeonAutomation:
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
                                 self._auto_battle_stage = "claim"
-                                self._stable_target_stage = None
-                                self._stable_target_signature = None
-                                self._auto_battle_due_at = time.monotonic() + 0.20
-                                self._auto_battle_deadline = time.monotonic() + 30.2
+                                self._auto_battle_due_at = time.monotonic() + 1.0
+                                self._auto_battle_deadline = time.monotonic() + 31.0
                                 logging.info(
-                                    "Activate clicked; starting Claim screen checks every 200 ms"
+                                    "Activate clicked; waiting 1 second before the first Claim screenshot"
                                 )
                                 self.on_status(
-                                    "«Активировать» нажато • ищу «Забрать» с проверкой каждые 200 мс"
+                                    "«Активировать» нажато • жду 1 секунду перед снимком «Забрать»"
                                 )
                                 continue
 
@@ -2599,36 +2554,12 @@ class DungeonAutomation:
                             continue
 
                         if stage == "claim":
-                            if result.claim_buttons and result.claim_text_matches:
+                            if result.claim_buttons:
                                 claim_button = max(
                                     result.claim_buttons,
                                     key=lambda item: (item.score, item.center[1], item.center[0]),
                                 )
-                                width, height = screenshot.size
-                                modal_claim_texts = [
-                                    item for item in result.claim_text_matches
-                                    if width * 0.46 <= item.center[0] <= width * 0.82
-                                    and height * 0.52 <= item.center[1] <= height * 0.86
-                                ]
-                                if modal_claim_texts:
-                                    claim_text = min(
-                                        modal_claim_texts,
-                                        key=lambda item: (
-                                            abs(item.center[0] - claim_button.center[0])
-                                            + abs(item.center[1] - claim_button.center[1])
-                                        ),
-                                    )
-                                    stable_signature = (claim_text.center,)
-                                else:
-                                    stable_signature = None
-
-                                if not self._stable_transition_match("claim", stable_signature):
-                                    self.on_status(
-                                        "«Забрать» обнаружена • проверяю те же координаты через 200 мс"
-                                    )
-                                    continue
-
-                                self.on_status("«Забрать» на тех же координатах • нажимаю")
+                                self.on_status("Найдена кнопка «Забрать»")
                                 self._move_and_click(
                                     screenshot=screenshot,
                                     result=result,
@@ -2642,9 +2573,6 @@ class DungeonAutomation:
                                     continue
                                 self._completed_cycles = 0
                                 self._auto_battle_stage = "enter_battle"
-                                self._stable_target_stage = None
-                                self._stable_target_signature = None
-                                self._auto_battle_due_at = None
                                 self._auto_battle_deadline = time.monotonic() + 30.0
                                 self._waiting_transition = False
                                 self._last_choice_signature = None
@@ -2656,8 +2584,6 @@ class DungeonAutomation:
                                     "«Забрать» нажато • начинаю новую серию с «В бой!»"
                                 )
                                 continue
-                            else:
-                                self._stable_transition_match("claim", None)
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
                                 debug_path = self._save_scan_debug(screenshot, result)
