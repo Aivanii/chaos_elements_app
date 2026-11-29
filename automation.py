@@ -917,11 +917,118 @@ class GameScreenRecognizer:
         )
         return ()
 
+    @staticmethod
+    def _find_ok_button(
+        screenshot,
+        green_buttons: tuple[Match, ...],
+        text_matches: tuple[Match, ...],
+    ) -> tuple[Match, ...]:
+        width, height = screenshot.size
+        candidates = [
+            button for button in green_buttons
+            if width * 0.48 <= button.center[0] <= width * 0.84
+            and height * 0.68 <= button.center[1] <= height * 0.96
+            and button.width >= width * 0.075
+            and button.height >= height * 0.035
+            and 2.2 <= button.width / max(1, button.height) <= 4.8
+        ]
+
+        matched = []
+        for button in candidates:
+            margin_x = max(10, int(button.width * 0.12))
+            margin_y = max(8, int(button.height * 0.22))
+            for text_match in text_matches:
+                tx, ty = text_match.center
+                if (
+                    button.x - margin_x <= tx <= button.x + button.width + margin_x
+                    and button.y - margin_y <= ty <= button.y + button.height + margin_y
+                ):
+                    matched.append(button)
+                    break
+
+        if len(matched) == 1:
+            selected = matched[0]
+            logging.info(
+                "OK selected by text inside green confirmation button: bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        if len(matched) > 1:
+            logging.warning(
+                "Several green buttons contain an OK OCR match; refusing ambiguous click: %s",
+                [(m.x, m.y, m.width, m.height) for m in matched],
+            )
+            return ()
+
+        if len(candidates) == 1:
+            selected = candidates[0]
+            logging.info(
+                "OK selected by unique lower-center green confirmation button: "
+                "bounds=(%s,%s,%s,%s); OCR text not required",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        if candidates:
+            logging.warning(
+                "Several possible green OK buttons in confirmation area; refusing ambiguous click: %s",
+                [(m.x, m.y, m.width, m.height) for m in candidates],
+            )
+            return ()
+
+        visible_text = [
+            match for match in text_matches
+            if width * 0.48 <= match.center[0] <= width * 0.84
+            and height * 0.68 <= match.center[1] <= height * 0.96
+        ]
+        if len(visible_text) == 1:
+            selected = visible_text[0]
+            logging.info(
+                "OK selected by unique OCR match in confirmation area: "
+                "bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        if visible_text:
+            target_x = width * 0.645
+            target_y = height * 0.835
+            visible_text.sort(
+                key=lambda match: (
+                    abs(match.center[0] - target_x) / max(1, width)
+                    + abs(match.center[1] - target_y) / max(1, height)
+                )
+            )
+            first = visible_text[0]
+            first_distance = (
+                abs(first.center[0] - target_x) / max(1, width)
+                + abs(first.center[1] - target_y) / max(1, height)
+            )
+            if first_distance <= 0.12:
+                logging.info(
+                    "OK selected by lower confirmation-row position: "
+                    "bounds=(%s,%s,%s,%s)",
+                    first.x, first.y, first.width, first.height,
+                )
+                return (first,)
+
+        logging.warning(
+            "No unambiguous OK target in lower confirmation area; "
+            "OCR candidates=%s green candidates=%s",
+            [(m.x, m.y, m.width, m.height) for m in text_matches],
+            [(m.x, m.y, m.width, m.height) for m in green_buttons],
+        )
+        return ()
+
     def scan(self, screenshot) -> ScanResult:
-        elements, auto_battle_text, ok_buttons, activate_buttons, claim_buttons = self._ocr(screenshot)
+        elements, auto_battle_text, ok_text_matches, activate_buttons, claim_buttons = self._ocr(screenshot)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
+        )
+        ok_buttons = self._find_ok_button(
+            screenshot, raw_buttons, ok_text_matches
         )
 
 
@@ -1894,10 +2001,7 @@ class DungeonAutomation:
 
                         if stage == "ok":
                             if result.ok_buttons:
-                                ok_button = max(
-                                    result.ok_buttons,
-                                    key=lambda item: (item.score, item.center[1], item.center[0]),
-                                )
+                                ok_button = result.ok_buttons[0]
                                 self.on_status("Найдена кнопка «ОК»")
                                 self._move_and_click(
                                     screenshot=screenshot,
