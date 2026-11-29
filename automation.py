@@ -2214,6 +2214,15 @@ class DungeonAutomation:
             )
 
         if not self._paused.is_set() and not self._stop.is_set():
+            # Recheck the live screen after moving the pointer and immediately before clicking.
+            if mac_display is not None:
+                safety_screenshot = mac_display.capture()
+            else:
+                safety_screenshot = pyautogui.screenshot()
+            self.recognizer.scan(safety_screenshot)
+
+            if self._paused.is_set() or self._stop.is_set():
+                return actual_position
             if mac_display is not None:
                 mac_display.click(actual_position)
             else:
@@ -2362,7 +2371,20 @@ class DungeonAutomation:
                                 self.on_status(
                                     "«В бой!» обнаружена • жду 1 секунду и обновляю снимок"
                                 )
-                                if self._stop.wait(1.0) or self._paused.is_set():
+                                # Keep checking the entire screen during the 1-second settle period.
+                                settle_deadline = time.monotonic() + 1.0
+                                while time.monotonic() < settle_deadline:
+                                    remaining = settle_deadline - time.monotonic()
+                                    if self._stop.wait(min(0.2, remaining)) or self._paused.is_set():
+                                        break
+                                    if mac_display is not None:
+                                        screenshot = mac_display.capture()
+                                    else:
+                                        assert pyautogui is not None
+                                        screenshot = pyautogui.screenshot()
+                                    self.recognizer.scan(screenshot)
+
+                                if self._stop.is_set() or self._paused.is_set():
                                     continue
 
                                 if mac_display is not None:
