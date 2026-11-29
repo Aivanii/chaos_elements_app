@@ -869,6 +869,80 @@ class GameScreenRecognizer:
         )
         return ()
 
+    @staticmethod
+    def _find_activate_button(
+        screenshot, green_buttons: tuple[Match, ...], text_label: Match,
+    ) -> Match | None:
+        """
+        Resolve the Activate label to the actual green button contour.
+        Never infer a click point by adding a fixed offset to OCR text.
+        """
+        width, height = screenshot.size
+        label_left = text_label.x
+        label_top = text_label.y
+        label_right = text_label.x + text_label.width
+        label_bottom = text_label.y + text_label.height
+        candidates: list[tuple[float, Match]] = []
+
+        for button in green_buttons:
+            if (
+                button.width < max(45, width * 0.045)
+                or button.height < max(18, height * 0.022)
+                or not 1.8 <= button.width / max(1, button.height) <= 6.2
+            ):
+                continue
+
+            button_right = button.x + button.width
+            button_bottom = button.y + button.height
+            overlap_x = max(0, min(label_right, button_right) - max(label_left, button.x))
+            overlap_y = max(0, min(label_bottom, button_bottom) - max(label_top, button.y))
+            x_overlap_ratio = overlap_x / max(1, min(text_label.width, button.width))
+
+            center_dx = abs(button.center[0] - text_label.center[0])
+            if x_overlap_ratio < 0.25 and center_dx > max(35, button.width * 0.35):
+                continue
+
+            # The button can contain the text or sit immediately below it.
+            if button_bottom < label_top - max(10, text_label.height):
+                continue
+            vertical_gap = max(0, button.y - label_bottom)
+            if vertical_gap > max(120, int(height * 0.18)):
+                continue
+
+            horizontal_cost = center_dx / max(1.0, button.width)
+            vertical_cost = vertical_gap / max(1.0, height * 0.10)
+            overlap_bonus = 0.35 if overlap_y > 0 else 0.0
+            score = horizontal_cost + vertical_cost - overlap_bonus
+            candidates.append((score, button))
+
+        if not candidates:
+            logging.warning(
+                "Activate label found but no matching green button contour: "
+                "label=%s green_candidates=%s",
+                (text_label.x, text_label.y, text_label.width, text_label.height),
+                [(m.x, m.y, m.width, m.height) for m in green_buttons],
+            )
+            return None
+
+        candidates.sort(key=lambda item: item[0])
+        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.12:
+            logging.warning(
+                "Activate target is ambiguous; refusing to click: %s",
+                [(round(score, 3), (m.x, m.y, m.width, m.height))
+                 for score, m in candidates[:3]],
+            )
+            return None
+
+        selected_score, selected = candidates[0]
+        logging.info(
+            "Activate OCR label matched actual green button contour: "
+            "label=%s button=%s score=%.3f",
+            (text_label.x, text_label.y, text_label.width, text_label.height),
+            (selected.x, selected.y, selected.width, selected.height),
+            selected_score,
+        )
+        return selected
+
     def _ocr(
         self, screenshot, detect_claim: bool = False,
         region: tuple[int, int, int, int] | None = None,
@@ -2564,15 +2638,18 @@ class DungeonAutomation:
                                     result.activate_buttons,
                                     key=lambda item: (item.score, item.width * item.height),
                                 )
-                                activate_target = (
-                                    activate_label.center[0],
-                                    min(
-                                        screenshot.height - 1,
-                                        activate_label.center[1] + round(screenshot.height * 0.085),
-                                    ),
+                                activate_button = self.recognizer._find_activate_button(
+                                    screenshot, result.green_button_candidates, activate_label
                                 )
+                                if activate_button is None:
+                                    self.on_status(
+                                        "Надпись «Активировать» найдена • уточняю положение самой кнопки"
+                                    )
+                                    continue
+
+                                activate_target = activate_button.center
                                 logging.info(
-                                    "Activate label detected at %s; clicking control below at %s",
+                                    "Activate label detected at %s; actual green button center=%s",
                                     activate_label.center, activate_target,
                                 )
                                 self.on_status("Найдена кнопка «Активировать»")
