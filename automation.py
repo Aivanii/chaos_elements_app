@@ -36,6 +36,8 @@ class ScanResult:
     element_matches: dict[str, tuple[Match, ...]]
     screenshot_size: tuple[int, int]
     auto_battle_buttons: tuple[Match, ...] = ()
+    ok_buttons: tuple[Match, ...] = ()
+    activate_buttons: tuple[Match, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -493,7 +495,29 @@ class GameScreenRecognizer:
             for token in tokens
         )
 
-    def _ocr(self, screenshot) -> tuple[dict[str, tuple[Match, ...]], tuple[Match, ...]]:
+    @classmethod
+    def _is_ok_line(cls, value: str) -> bool:
+        tokens = cls._normalize(value).split()
+        return any(token in {"ок", "ok", "oк", "0к"} for token in tokens)
+
+    @classmethod
+    def _is_activate_line(cls, value: str) -> bool:
+        from difflib import SequenceMatcher
+
+        compact = "".join(cls._normalize(value).split())
+        if compact.startswith("активир") or compact.startswith("activate"):
+            return True
+        return (
+            SequenceMatcher(None, compact, "активировать").ratio() >= 0.72
+            or SequenceMatcher(None, compact, "активируй").ratio() >= 0.76
+        )
+
+    def _ocr(self, screenshot) -> tuple[
+        dict[str, tuple[Match, ...]],
+        tuple[Match, ...],
+        tuple[Match, ...],
+        tuple[Match, ...],
+    ]:
         if not self.ready or self._pytesseract is None:
             raise RuntimeError(self._init_error or "Tesseract OCR недоступен")
 
@@ -528,7 +552,13 @@ class GameScreenRecognizer:
                 confidence = float(data["conf"][i])
             except (TypeError, ValueError, KeyError):
                 confidence = -1
-            if not token or confidence < 12:
+            normalized_token = self._normalize(token).replace(" ", "")
+            short_ok_token = normalized_token in {"ок", "ok", "oк", "0к"}
+            activate_token = (
+                normalized_token.startswith("активир")
+                or normalized_token.startswith("activate")
+            )
+            if not token or (confidence < 12 and not short_ok_token and not activate_token):
                 continue
             key = (
                 int(data["block_num"][i]),
@@ -539,6 +569,8 @@ class GameScreenRecognizer:
 
         elements: dict[str, list[Match]] = {key: [] for key in ELEMENT_IDS}
         auto_battle: list[Match] = []
+        ok_buttons: list[Match] = []
+        activate_buttons: list[Match] = []
         for indices in groups.values():
             text = " ".join((data["text"][i] or "").strip() for i in indices)
             left = min(int(data["left"][i]) for i in indices)
@@ -567,10 +599,23 @@ class GameScreenRecognizer:
             in_lower_right = center_x >= image.width * 0.48 and center_y >= image.height * 0.48
             if in_lower_right and self._is_auto_battle_line(text):
                 auto_battle.append(match)
+            if self._is_ok_line(text):
+                ok_buttons.append(match)
+            if self._is_activate_line(text):
+                activate_buttons.append(match)
 
         clean_elements = {key: tuple(value) for key, value in elements.items() if value}
         auto_battle.sort(key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True)
-        return clean_elements, tuple(auto_battle)
+        ok_buttons.sort(key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True)
+        activate_buttons.sort(
+            key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True
+        )
+        return (
+            clean_elements,
+            tuple(auto_battle),
+            tuple(ok_buttons),
+            tuple(activate_buttons),
+        )
 
     def _find_attack_buttons(self, screenshot) -> tuple[Match, ...]:
 
@@ -705,7 +750,7 @@ class GameScreenRecognizer:
         return ()
 
     def scan(self, screenshot) -> ScanResult:
-        elements, auto_battle_text = self._ocr(screenshot)
+        elements, auto_battle_text, ok_buttons, activate_buttons = self._ocr(screenshot)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
@@ -726,7 +771,10 @@ class GameScreenRecognizer:
                     break
             if aligned:
                 buttons.append(button)
-        return ScanResult(tuple(buttons), elements, screenshot.size, auto_battle_buttons)
+        return ScanResult(
+            tuple(buttons), elements, screenshot.size,
+            auto_battle_buttons, ok_buttons, activate_buttons,
+        )
 
 def choose_decision(result: ScanResult, order: Iterable[str],
                     screen_size: tuple[int, int] | None = None) -> Decision | None:
@@ -1057,6 +1105,7 @@ class DungeonAutomation:
         self._hotkey_start_error = ""
         self._click_sent_at: float | None = None
         self._auto_battle_pending = False
+        self._auto_battle_stage: str | None = None
         self._auto_battle_due_at: float | None = None
         self._auto_battle_deadline: float | None = None
 
@@ -1113,6 +1162,7 @@ class DungeonAutomation:
             self._hotkey_start_error = ""
             self._click_sent_at = None
             self._auto_battle_pending = False
+            self._auto_battle_stage = None
             self._auto_battle_due_at = None
             self._auto_battle_deadline = None
 
@@ -1157,6 +1207,7 @@ class DungeonAutomation:
         self._stop.set()
         self._paused.clear()
         self._auto_battle_pending = False
+        self._auto_battle_stage = None
         self._auto_battle_due_at = None
         self._auto_battle_deadline = None
         with self._lock:
@@ -1398,6 +1449,18 @@ class DungeonAutomation:
                     outline="#FF4FD8", width=4,
                 )
                 draw.text((match.x, max(0, match.y - 20)), f"AUTO BATTLE {index}", fill="#FF4FD8")
+            for index, match in enumerate(result.ok_buttons, start=1):
+                draw.rectangle(
+                    (match.x, match.y, match.x + match.width, match.y + match.height),
+                    outline="#FFE066", width=4,
+                )
+                draw.text((match.x, max(0, match.y - 20)), f"OK {index}", fill="#FFE066")
+            for index, match in enumerate(result.activate_buttons, start=1):
+                draw.rectangle(
+                    (match.x, match.y, match.x + match.width, match.y + match.height),
+                    outline="#74F0A5", width=4,
+                )
+                draw.text((match.x, max(0, match.y - 20)), f"ACTIVATE {index}", fill="#74F0A5")
             if target is not None:
                 x, y = target
 
@@ -1569,66 +1632,168 @@ class DungeonAutomation:
                     )
                     if result.auto_battle_buttons:
                         logging.info(
-                            "Auto-battle text detected: %s",
+                            "Auto-battle detected: %s",
                             [(m.x, m.y, m.width, m.height, round(m.score, 2))
                              for m in result.auto_battle_buttons],
+                        )
+                    if result.ok_buttons:
+                        logging.info(
+                            "OK text detected anywhere on screen: %s",
+                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                             for m in result.ok_buttons],
+                        )
+                    if result.activate_buttons:
+                        logging.info(
+                            "Activate text detected anywhere on screen: %s",
+                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                             for m in result.activate_buttons],
                         )
 
                     if self._auto_battle_pending:
                         now = time.monotonic()
-                        if result.attack_buttons:
+                        stage = self._auto_battle_stage or "auto"
+
+                        if stage == "auto":
+                            if result.attack_buttons:
+                                if self._auto_battle_deadline and now >= self._auto_battle_deadline:
+                                    debug_path = self._save_scan_debug(screenshot, result)
+                                    self._auto_battle_pending = False
+                                    self._auto_battle_stage = None
+                                    self._auto_battle_due_at = None
+                                    self._auto_battle_deadline = None
+                                    self._waiting_transition = False
+                                    self._click_sent_at = None
+                                    raise RuntimeError(
+                                        "После нажатия «Напасть» игровой экран не перешёл к бою. "
+                                        f"Кнопка «Автобой» не обнаружена. Диагностика: {debug_path}"
+                                    )
+                                self.on_status("Ожидаю перехода на экран боя…")
+                                continue
+
+                            if result.auto_battle_buttons:
+                                auto_button = max(
+                                    result.auto_battle_buttons,
+                                    key=lambda item: (item.score, item.center[1], item.center[0]),
+                                )
+                                self.on_status("Найдена кнопка «Автобой»")
+                                self._move_and_click(
+                                    screenshot=screenshot,
+                                    result=result,
+                                    target_pixel=auto_button.center,
+                                    screen_size=screen_size,
+                                    mac_display=mac_display,
+                                    pyautogui=pyautogui,
+                                    label="Автобой",
+                                )
+                                if self._paused.is_set() or self._stop.is_set():
+                                    continue
+                                self._auto_battle_stage = "ok"
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = time.monotonic() + 180.0
+                                self._click_sent_at = None
+                                logging.info("Auto-battle button clicked; waiting for OK anywhere on screen")
+                                self.on_status("«Автобой» нажато • ищу «ОК» по всему экрану")
+                                continue
+
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
                                 debug_path = self._save_scan_debug(screenshot, result)
                                 self._auto_battle_pending = False
+                                self._auto_battle_stage = None
                                 self._auto_battle_due_at = None
                                 self._auto_battle_deadline = None
                                 self._waiting_transition = False
                                 self._click_sent_at = None
                                 raise RuntimeError(
-                                    "После нажатия «Напасть» игровой экран не перешёл к бою. "
-                                    f"Кнопка «Автобой» не обнаружена. Диагностика: {debug_path}"
+                                    "Не удалось найти кнопку «Автобой» в правой нижней части экрана. "
+                                    f"Диагностика: {debug_path}"
                                 )
-                            self.on_status("Ожидаю перехода на экран боя…")
+                            self.on_status("Жду появления кнопки «Автобой»…")
                             continue
 
-                        if result.auto_battle_buttons:
-                            auto_button = max(
-                                result.auto_battle_buttons,
-                                key=lambda item: (item.score, item.center[1], item.center[0]),
-                            )
-                            self.on_status("Найдена кнопка «Автобой»")
-                            self._move_and_click(
-                                screenshot=screenshot,
-                                result=result,
-                                target_pixel=auto_button.center,
-                                screen_size=screen_size,
-                                mac_display=mac_display,
-                                pyautogui=pyautogui,
-                                label="Автобой",
-                            )
-                            if self._paused.is_set() or self._stop.is_set():
+                        if stage == "ok":
+                            if result.ok_buttons:
+                                ok_button = max(
+                                    result.ok_buttons,
+                                    key=lambda item: (item.score, item.center[1], item.center[0]),
+                                )
+                                self.on_status("Найдена кнопка «ОК»")
+                                self._move_and_click(
+                                    screenshot=screenshot,
+                                    result=result,
+                                    target_pixel=ok_button.center,
+                                    screen_size=screen_size,
+                                    mac_display=mac_display,
+                                    pyautogui=pyautogui,
+                                    label="ОК",
+                                )
+                                if self._paused.is_set() or self._stop.is_set():
+                                    continue
+                                self._auto_battle_stage = "activate"
+                                self._auto_battle_deadline = time.monotonic() + 30.0
+                                logging.info("OK clicked; waiting for Activate anywhere on screen")
+                                self.on_status("«ОК» нажато • ищу «Активировать» по всему экрану")
                                 continue
-                            self._auto_battle_pending = False
-                            self._auto_battle_due_at = None
-                            self._auto_battle_deadline = None
-                            self._click_sent_at = None
-                            logging.info("Auto-battle button clicked")
-                            self.on_status("Автобой включён • продолжаю отслеживать экран")
+
+                            if self._auto_battle_deadline and now >= self._auto_battle_deadline:
+                                debug_path = self._save_scan_debug(screenshot, result)
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._click_sent_at = None
+                                raise RuntimeError(
+                                    "После нажатия «Автобой» не появилась кнопка «ОК» "
+                                    f"за 180 секунд. Диагностика: {debug_path}"
+                                )
+                            self.on_status("Ищу «ОК» по всему экрану…")
                             continue
 
-                        if self._auto_battle_deadline and now >= self._auto_battle_deadline:
-                            debug_path = self._save_scan_debug(screenshot, result)
-                            self._auto_battle_pending = False
-                            self._auto_battle_due_at = None
-                            self._auto_battle_deadline = None
-                            self._waiting_transition = False
-                            self._click_sent_at = None
-                            raise RuntimeError(
-                                "Не удалось найти кнопку «Автобой» в правой нижней части экрана. "
-                                f"Проверь, что она видна и не перекрыта. Диагностика: {debug_path}"
-                            )
-                        self.on_status("Жду появления кнопки «Автобой»…")
-                        continue
+                        if stage == "activate":
+                            if result.activate_buttons:
+                                activate_button = max(
+                                    result.activate_buttons,
+                                    key=lambda item: (item.score, item.center[1], item.center[0]),
+                                )
+                                self.on_status("Найдена кнопка «Активировать»")
+                                self._move_and_click(
+                                    screenshot=screenshot,
+                                    result=result,
+                                    target_pixel=activate_button.center,
+                                    screen_size=screen_size,
+                                    mac_display=mac_display,
+                                    pyautogui=pyautogui,
+                                    label="Активировать",
+                                )
+                                if self._paused.is_set() or self._stop.is_set():
+                                    continue
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._last_choice_signature = None
+                                self._click_sent_at = None
+                                logging.info("Activate button clicked; action sequence completed")
+                                self.on_status("«Активировать» нажато • продолжаю поиск стихий")
+                                continue
+
+                            if self._auto_battle_deadline and now >= self._auto_battle_deadline:
+                                debug_path = self._save_scan_debug(screenshot, result)
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._click_sent_at = None
+                                raise RuntimeError(
+                                    "После нажатия «ОК» не появилась кнопка «Активировать» "
+                                    f"за 30 секунд. Диагностика: {debug_path}"
+                                )
+                            self.on_status("Ищу «Активировать» по всему экрану…")
+                            continue
+
+                        raise RuntimeError(f"Неизвестный этап автоматизации: {stage}")
 
                     if self._waiting_transition:
                         if not result.attack_buttons:
@@ -1687,6 +1852,7 @@ class DungeonAutomation:
                     self._last_choice_signature = self._choice_signature(result)
                     self._click_sent_at = time.monotonic()
                     self._auto_battle_pending = True
+                    self._auto_battle_stage = "auto"
                     auto_battle_delay = random.uniform(0.2, 0.95)
                     self._auto_battle_due_at = self._click_sent_at + auto_battle_delay
                     self._auto_battle_deadline = self._auto_battle_due_at + 10.0
@@ -1710,6 +1876,7 @@ class DungeonAutomation:
             self._report_fatal(f"Не удалось запустить автоматизацию: {exc}")
         finally:
             self._auto_battle_pending = False
+            self._auto_battle_stage = None
             self._auto_battle_due_at = None
             self._auto_battle_deadline = None
             with self._lock:
