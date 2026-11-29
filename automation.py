@@ -768,15 +768,37 @@ class GameScreenRecognizer:
         text_matches: tuple[Match, ...],
     ) -> tuple[Match, ...]:
         width, height = screenshot.size
+
+        dialog_left = width * 0.46
+        dialog_right = width * 0.82
+        dialog_top = height * 0.52
+        dialog_bottom = height * 0.86
+
         candidates = [
             button for button in green_buttons
             if button.width >= max(45, width * 0.045)
             and button.height >= max(18, height * 0.022)
             and 1.6 <= button.width / max(1, button.height) <= 6.0
+            and dialog_left <= button.center[0] <= dialog_right
+            and dialog_top <= button.center[1] <= dialog_bottom
         ]
+        modal_text_matches = [
+            text_match for text_match in text_matches
+            if dialog_left <= text_match.center[0] <= dialog_right
+            and dialog_top <= text_match.center[1] <= dialog_bottom
+        ]
+        ignored_text_matches = [
+            text_match for text_match in text_matches
+            if text_match not in modal_text_matches
+        ]
+        if ignored_text_matches:
+            logging.warning(
+                "Ignoring Claim OCR outside the game reward dialog: %s",
+                [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
+            )
 
         matched: list[tuple[Match, Match]] = []
-        for text_match in text_matches:
+        for text_match in modal_text_matches:
             tx, ty = text_match.center
             for button in candidates:
                 margin_x = max(12, int(button.width * 0.22))
@@ -797,18 +819,18 @@ class GameScreenRecognizer:
                 ),
             )
             logging.info(
-                "Claim matched green button: button=(%s,%s,%s,%s), text=%s, "
-                "text_matches=%s, green_candidates=%s",
+                "Claim matched green reward button: button=(%s,%s,%s,%s), text=%s, "
+                "modal_text_matches=%s, green_candidates=%s",
                 selected_button.x, selected_button.y,
                 selected_button.width, selected_button.height,
-                selected_text.center, len(text_matches), len(candidates),
+                selected_text.center, len(modal_text_matches), len(candidates),
             )
             return (selected_button,)
 
-        if len(text_matches) == 1:
-            selected = text_matches[0]
+        if len(modal_text_matches) == 1:
+            selected = modal_text_matches[0]
             logging.warning(
-                "Claim OCR found one unique label; clicking its center: "
+                "Claim OCR found one label inside the reward dialog; clicking its center: "
                 "bounds=(%s,%s,%s,%s)",
                 selected.x, selected.y, selected.width, selected.height,
             )
@@ -816,19 +838,15 @@ class GameScreenRecognizer:
 
         target_x = width * 0.635
         target_y = height * 0.692
-        modal_candidates = [
-            button for button in candidates
-            if width * 0.48 <= button.center[0] <= width * 0.80
-            and height * 0.54 <= button.center[1] <= height * 0.84
-        ]
-        if modal_candidates:
-            modal_candidates.sort(
+        if candidates:
+            ordered = sorted(
+                candidates,
                 key=lambda button: (
                     abs(button.center[0] - target_x) / max(1, width)
                     + abs(button.center[1] - target_y) / max(1, height)
-                )
+                ),
             )
-            selected = modal_candidates[0]
+            selected = ordered[0]
             distance = (
                 abs(selected.center[0] - target_x) / max(1, width)
                 + abs(selected.center[1] - target_y) / max(1, height)
@@ -838,15 +856,16 @@ class GameScreenRecognizer:
                     "Claim text not recognized; using green button in reward dialog area: "
                     "bounds=(%s,%s,%s,%s), distance=%.4f, candidates=%s",
                     selected.x, selected.y, selected.width, selected.height,
-                    distance, len(modal_candidates),
+                    distance, len(candidates),
                 )
                 return (selected,)
 
         logging.debug(
-            "Claim target not found on this frame: OCR=%s green=%s modal_green=%s",
-            [(m.x, m.y, m.width, m.height) for m in text_matches],
+            "Claim target not found in reward dialog: modal_OCR=%s ignored_OCR=%s "
+            "green_candidates=%s",
+            [(m.x, m.y, m.width, m.height) for m in modal_text_matches],
+            [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
             [(m.x, m.y, m.width, m.height) for m in candidates],
-            [(m.x, m.y, m.width, m.height) for m in modal_candidates],
         )
         return ()
 
