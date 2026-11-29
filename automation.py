@@ -1106,6 +1106,7 @@ class DungeonAutomation:
         self._click_sent_at: float | None = None
         self._auto_battle_pending = False
         self._auto_battle_stage: str | None = None
+        self._completed_cycles = 0
         self._auto_battle_due_at: float | None = None
         self._auto_battle_deadline: float | None = None
 
@@ -1163,6 +1164,7 @@ class DungeonAutomation:
             self._click_sent_at = None
             self._auto_battle_pending = False
             self._auto_battle_stage = None
+            self._completed_cycles = 0
             self._auto_battle_due_at = None
             self._auto_battle_deadline = None
 
@@ -1728,10 +1730,34 @@ class DungeonAutomation:
                                 )
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
-                                self._auto_battle_stage = "activate"
-                                self._auto_battle_deadline = time.monotonic() + 30.0
-                                logging.info("OK clicked; waiting for Activate anywhere on screen")
-                                self.on_status("«ОК» нажато • ищу «Активировать» по всему экрану")
+
+                                self._completed_cycles += 1
+                                logging.info(
+                                    "Cycle completed: %s/5",
+                                    self._completed_cycles,
+                                )
+
+                                if self._completed_cycles >= 5:
+                                    self._auto_battle_stage = "activate"
+                                    self._auto_battle_deadline = time.monotonic() + 30.0
+                                    logging.info(
+                                        "Five cycles completed; waiting for Activate anywhere on screen"
+                                    )
+                                    self.on_status(
+                                        "Завершено 5 циклов • ищу «Активировать» по всему экрану"
+                                    )
+                                else:
+                                    completed = self._completed_cycles
+                                    self._auto_battle_pending = False
+                                    self._auto_battle_stage = None
+                                    self._auto_battle_due_at = None
+                                    self._auto_battle_deadline = None
+                                    self._waiting_transition = False
+                                    self._last_choice_signature = None
+                                    self._click_sent_at = None
+                                    self.on_status(
+                                        f"Цикл {completed}/5 завершён • ищу следующий бой"
+                                    )
                                 continue
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
@@ -1769,13 +1795,18 @@ class DungeonAutomation:
                                     continue
                                 self._auto_battle_pending = False
                                 self._auto_battle_stage = None
+                                self._completed_cycles = 0
                                 self._auto_battle_due_at = None
                                 self._auto_battle_deadline = None
                                 self._waiting_transition = False
                                 self._last_choice_signature = None
                                 self._click_sent_at = None
-                                logging.info("Activate button clicked; action sequence completed")
-                                self.on_status("«Активировать» нажато • продолжаю поиск стихий")
+                                logging.info(
+                                    "Activate button clicked; five-cycle batch completed, counter reset"
+                                )
+                                self.on_status(
+                                    "«Активировать» нажато • счётчик сброшен, начинаю новые 5 циклов"
+                                )
                                 continue
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
