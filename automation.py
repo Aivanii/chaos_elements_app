@@ -1514,7 +1514,8 @@ class GameScreenRecognizer:
         regions = {
             "auto": (0.52, 0.50, 1.00, 1.00),
             "ok": (0.40, 0.62, 0.90, 0.99),
-            "activate": (0.18, 0.20, 0.82, 0.88),
+            # The Activate dialog can appear in different screen areas.
+            "activate": (0.00, 0.00, 1.00, 1.00),
             "claim": (0.43, 0.47, 0.85, 0.90),
         }
         if mode in regions:
