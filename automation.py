@@ -869,77 +869,164 @@ class GameScreenRecognizer:
         )
         return ()
 
-    @staticmethod
     def _find_activate_button(
-        screenshot, green_buttons: tuple[Match, ...], text_label: Match,
+        self, screenshot, text_label: Match,
     ) -> Match | None:
         """
-        Resolve the Activate label to the actual green button contour.
-        Never infer a click point by adding a fixed offset to OCR text.
+        Find the round gold/orange activation control positioned next to the
+        OCR-recognized Activate label. The search follows the label, so the
+        control may appear anywhere on the screen.
         """
+        if self._cv2 is None or self._np is None:
+            logging.warning("OpenCV is unavailable; cannot safely locate Activate control")
+            return None
+
+        cv2, np = self._cv2, self._np
         width, height = screenshot.size
-        label_left = text_label.x
-        label_top = text_label.y
-        label_right = text_label.x + text_label.width
+        label_center_x = text_label.center[0]
         label_bottom = text_label.y + text_label.height
+
+        # Inspect a compact area immediately below the label. This area moves
+        # with the label instead of assuming a fixed position on the display.
+        half_width = max(48, int(text_label.width * 1.15), int(width * 0.075))
+        search_left = max(0, label_center_x - half_width)
+        search_right = min(width, label_center_x + half_width)
+        search_top = max(0, label_bottom - max(3, int(height * 0.01)))
+        search_bottom = min(height, label_bottom + max(80, int(height * 0.22)))
+        if search_right - search_left < 12 or search_bottom - search_top < 12:
+            return None
+
+        rgb = np.asarray(screenshot.convert("RGB"))
+        roi_rgb = rgb[search_top:search_bottom, search_left:search_right]
+        hsv = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2HSV)
+
+        # The control in the supplied game screen is a glowing gold/orange
+        # circular disc, not a green rectangular CTA.
+        gold_mask = cv2.inRange(
+            hsv,
+            np.array([0, 65, 65], dtype=np.uint8),
+            np.array([40, 255, 255], dtype=np.uint8),
+        )
+        red_mask = cv2.inRange(
+            hsv,
+            np.array([170, 65, 65], dtype=np.uint8),
+            np.array([179, 255, 255], dtype=np.uint8),
+        )
+        mask = cv2.bitwise_or(gold_mask, red_mask)
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+
+        min_diameter = max(14, int(height * 0.025))
+        max_diameter = max(min_diameter + 1, int(height * 0.18))
+        max_dx = max(42, int(text_label.width * 0.65), int(width * 0.055))
+        min_dy = -max(5, int(text_label.height * 0.25))
+        max_dy = int(height * 0.20)
         candidates: list[tuple[float, Match]] = []
 
-        for button in green_buttons:
-            if (
-                button.width < max(45, width * 0.045)
-                or button.height < max(18, height * 0.022)
-                or not 1.8 <= button.width / max(1, button.height) <= 6.2
-            ):
+        contours, _ = cv2.findContours(
+            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            if min(w, h) < min_diameter or max(w, h) > max_diameter:
+                continue
+            aspect = w / max(1.0, float(h))
+            if not 0.62 <= aspect <= 1.48:
                 continue
 
-            button_right = button.x + button.width
-            button_bottom = button.y + button.height
-            overlap_x = max(0, min(label_right, button_right) - max(label_left, button.x))
-            overlap_y = max(0, min(label_bottom, button_bottom) - max(label_top, button.y))
-            x_overlap_ratio = overlap_x / max(1, min(text_label.width, button.width))
-
-            center_dx = abs(button.center[0] - text_label.center[0])
-            if x_overlap_ratio < 0.25 and center_dx > max(35, button.width * 0.35):
+            area = float(cv2.contourArea(contour))
+            perimeter = float(cv2.arcLength(contour, True))
+            if area < 45 or perimeter <= 0:
+                continue
+            circularity = (4.0 * np.pi * area) / (perimeter * perimeter)
+            if circularity < 0.28:
                 continue
 
-            # The button can contain the text or sit immediately below it.
-            if button_bottom < label_top - max(10, text_label.height):
-                continue
-            vertical_gap = max(0, button.y - label_bottom)
-            if vertical_gap > max(120, int(height * 0.18)):
+            center_x = search_left + x + w // 2
+            center_y = search_top + y + h // 2
+            dx = abs(center_x - label_center_x)
+            dy = center_y - label_bottom
+            if dx > max_dx or not min_dy <= dy <= max_dy:
                 continue
 
-            horizontal_cost = center_dx / max(1.0, button.width)
-            vertical_cost = vertical_gap / max(1.0, height * 0.10)
-            overlap_bonus = 0.35 if overlap_y > 0 else 0.0
-            score = horizontal_cost + vertical_cost - overlap_bonus
-            candidates.append((score, button))
+            # Prefer a nearly round, centered disc just beneath the label.
+            score = (
+                dx / max(1.0, max_dx)
+                + abs(dy - height * 0.07) / max(1.0, height * 0.12)
+                + (1.0 - min(1.0, circularity)) * 0.65
+            )
+            candidates.append((
+                score,
+                Match(
+                    search_left + x, search_top + y, w, h,
+                    max(0.0, min(1.0, circularity)),
+                ),
+            ))
+
+        # If the glow's color is washed out by animation, try its circular rim
+        # in grayscale, but only in the same small area adjacent to the label.
+        if not candidates:
+            gray = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY)
+            gray = cv2.GaussianBlur(gray, (9, 9), 2)
+            circles = cv2.HoughCircles(
+                gray, cv2.HOUGH_GRADIENT, dp=1.2,
+                minDist=max(16, min_diameter),
+                param1=90, param2=22,
+                minRadius=max(8, min_diameter // 2),
+                maxRadius=max(10, max_diameter // 2),
+            )
+            if circles is not None:
+                for circle_x, circle_y, radius in np.round(circles[0]).astype(int):
+                    center_x = search_left + int(circle_x)
+                    center_y = search_top + int(circle_y)
+                    dx = abs(center_x - label_center_x)
+                    dy = center_y - label_bottom
+                    diameter = int(radius * 2)
+                    if (
+                        dx > max_dx
+                        or not min_dy <= dy <= max_dy
+                        or not min_diameter <= diameter <= max_diameter
+                    ):
+                        continue
+                    score = (
+                        dx / max(1.0, max_dx)
+                        + abs(dy - height * 0.07) / max(1.0, height * 0.12)
+                    )
+                    candidates.append((
+                        score,
+                        Match(
+                            center_x - int(radius), center_y - int(radius),
+                            diameter, diameter, 0.5,
+                        ),
+                    ))
 
         if not candidates:
             logging.warning(
-                "Activate label found but no matching green button contour: "
-                "label=%s green_candidates=%s",
+                "Activate label found, but no round gold/orange control was detected: "
+                "label=%s search_region=(%s,%s,%s,%s)",
                 (text_label.x, text_label.y, text_label.width, text_label.height),
-                [(m.x, m.y, m.width, m.height) for m in green_buttons],
+                search_left, search_top, search_right, search_bottom,
             )
             return None
 
         candidates.sort(key=lambda item: item[0])
-        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.12:
+        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 0.16:
             logging.warning(
-                "Activate target is ambiguous; refusing to click: %s",
+                "Several similar round controls near Activate; refusing ambiguous click: %s",
                 [(round(score, 3), (m.x, m.y, m.width, m.height))
-                 for score, m in candidates[:3]],
+                 for score, m in candidates[:4]],
             )
             return None
 
         selected_score, selected = candidates[0]
         logging.info(
-            "Activate OCR label matched actual green button contour: "
-            "label=%s button=%s score=%.3f",
+            "Activate OCR label matched round gold/orange control: "
+            "label=%s button=(%s,%s,%s,%s) confidence=%.3f rank=%.3f",
             (text_label.x, text_label.y, text_label.width, text_label.height),
-            (selected.x, selected.y, selected.width, selected.height),
-            selected_score,
+            selected.x, selected.y, selected.width, selected.height,
+            selected.score, selected_score,
         )
         return selected
 
@@ -2639,7 +2726,7 @@ class DungeonAutomation:
                                     key=lambda item: (item.score, item.width * item.height),
                                 )
                                 activate_button = self.recognizer._find_activate_button(
-                                    screenshot, result.green_button_candidates, activate_label
+                                    screenshot, activate_label
                                 )
                                 if activate_button is None:
                                     self.on_status(
