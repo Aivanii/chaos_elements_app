@@ -1547,7 +1547,7 @@ class GameScreenRecognizer:
             ) = self._ocr(
                 screenshot, detect_claim=detect_claim,
                 region=region, mode=scan_mode,
-                psm=6 if scan_mode in {"ok", "activate", "claim"} else 11,
+                psm=6 if scan_mode in {"ok", "claim"} else 11,
             )
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
