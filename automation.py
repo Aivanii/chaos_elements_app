@@ -186,7 +186,7 @@ class MacMainDisplayController:
         self._post_mouse_event(q.kCGEventMouseMoved, global_point)
         return global_point
 
-    def move_to(self, target: tuple[int, int], duration: float = 0.42,
+    def move_to(self, target: tuple[int, int], duration: float = 0.25,
                 should_abort: Callable[[], bool] | None = None) -> None:
 
         start_global = self.position()
@@ -228,7 +228,7 @@ class MacMainDisplayController:
 
         q = self.Quartz
         self._post_mouse_event(q.kCGEventLeftMouseDown, point)
-        time.sleep(0.055)
+        time.sleep(0.04)
         self._post_mouse_event(q.kCGEventLeftMouseUp, point)
 
 
@@ -1796,20 +1796,20 @@ class DungeonAutomation:
 
         if mac_display is not None:
             mac_display.move_to(
-                (x, y), duration=0.42,
+                (x, y), duration=0.25,
                 should_abort=lambda: self._paused.is_set() or self._stop.is_set(),
             )
             if self._paused.is_set() or self._stop.is_set():
                 return mac_display.position()
-            time.sleep(0.08)
+            time.sleep(0.04)
             actual_position = mac_display.position()
         else:
             if pyautogui is None:
                 raise RuntimeError("Модуль управления мышью недоступен")
             pyautogui.moveTo(
-                x, y, duration=0.42, tween=pyautogui.easeInOutQuad
+                x, y, duration=0.25, tween=pyautogui.easeInOutQuad
             )
-            time.sleep(0.10)
+            time.sleep(0.05)
             actual_position = tuple(pyautogui.position())
 
         delta = (abs(actual_position[0] - x), abs(actual_position[1] - y))
@@ -1860,7 +1860,7 @@ class DungeonAutomation:
             last_no_button_notice = 0.0
             while not self._stop.is_set():
                 if self._paused.is_set():
-                    self._stop.wait(0.08)
+                    self._stop.wait(0.04)
                     continue
 
                 now = time.monotonic()
@@ -1868,16 +1868,16 @@ class DungeonAutomation:
                     if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
-                        delay = random.uniform(0.12, 0.25)
+                        delay = random.uniform(0.07, 0.14)
                 else:
-                    delay = random.uniform(0.20, 0.75)
+                    delay = random.uniform(0.10, 0.30)
                 deadline = time.monotonic() + delay
                 self.on_countdown(delay)
                 while not self._stop.is_set() and not self._paused.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    self._stop.wait(min(0.1, remaining))
+                    self._stop.wait(min(0.04, remaining))
                 if self._stop.is_set():
                     break
                 if self._paused.is_set():
@@ -2211,7 +2211,7 @@ class DungeonAutomation:
                     self._click_sent_at = time.monotonic()
                     self._auto_battle_pending = True
                     self._auto_battle_stage = "auto"
-                    auto_battle_delay = random.uniform(0.12, 0.40)
+                    auto_battle_delay = random.uniform(0.08, 0.22)
                     self._auto_battle_due_at = self._click_sent_at + auto_battle_delay
                     self._auto_battle_deadline = self._auto_battle_due_at + 10.0
                     self.on_countdown(auto_battle_delay)
