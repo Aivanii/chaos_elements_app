@@ -643,6 +643,65 @@ class GameScreenRecognizer:
         )
         return has_in and has_battle
 
+    @staticmethod
+    def _find_enter_battle_buttons(
+        screenshot,
+        green_buttons: tuple[Match, ...],
+        text_matches: tuple[Match, ...],
+    ) -> tuple[Match, ...]:
+        width, height = screenshot.size
+        candidates = [
+            button for button in green_buttons
+            if button.width >= width * 0.055
+            and button.height >= height * 0.025
+            and 2.2 <= button.width / max(1, button.height) <= 6.2
+        ]
+
+        matched = []
+        for button in candidates:
+            margin_x = max(10, int(button.width * 0.15))
+            margin_y = max(8, int(button.height * 0.25))
+            for text_match in text_matches:
+                tx, ty = text_match.center
+                if (
+                    button.x - margin_x <= tx <= button.x + button.width + margin_x
+                    and button.y - margin_y <= ty <= button.y + button.height + margin_y
+                ):
+                    matched.append(button)
+                    break
+
+        if len(matched) == 1:
+            selected = matched[0]
+            logging.info(
+                "Enter battle text matched a green button anywhere on screen: "
+                "bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        if len(matched) > 1:
+            logging.warning(
+                "Several green buttons match the Enter battle text; refusing ambiguous click: %s",
+                [(m.x, m.y, m.width, m.height) for m in matched],
+            )
+            return ()
+
+        if len(text_matches) == 1:
+            selected = text_matches[0]
+            logging.info(
+                "Using unique Enter battle OCR target because no green contour matched: "
+                "bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        logging.warning(
+            "No unique Enter battle target; OCR=%s green_buttons=%s",
+            [(m.x, m.y, m.width, m.height) for m in text_matches],
+            [(m.x, m.y, m.width, m.height) for m in candidates],
+        )
+        return ()
+
     def _ocr(self, screenshot) -> tuple[
         dict[str, tuple[Match, ...]],
         tuple[Match, ...],
@@ -1078,11 +1137,14 @@ class GameScreenRecognizer:
     def scan(self, screenshot) -> ScanResult:
         (
             elements, auto_battle_text, ok_text_matches,
-            activate_buttons, claim_buttons, enter_battle_buttons,
+            activate_buttons, claim_buttons, enter_battle_text_matches,
         ) = self._ocr(screenshot)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
+        )
+        enter_battle_buttons = self._find_enter_battle_buttons(
+            screenshot, raw_buttons, enter_battle_text_matches
         )
         ok_buttons = self._find_ok_button(
             screenshot, raw_buttons, ok_text_matches
@@ -1944,16 +2006,16 @@ class DungeonAutomation:
                     if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
-                        delay = random.uniform(0.07, 0.14)
+                        delay = random.uniform(0.03, 0.07)
                 else:
-                    delay = random.uniform(0.10, 0.30)
+                    delay = random.uniform(0.05, 0.12)
                 deadline = time.monotonic() + delay
                 self.on_countdown(delay)
                 while not self._stop.is_set() and not self._paused.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    self._stop.wait(min(0.04, remaining))
+                    self._stop.wait(min(0.02, remaining))
                 if self._stop.is_set():
                     break
                 if self._paused.is_set():
