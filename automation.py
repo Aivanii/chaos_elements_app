@@ -499,7 +499,14 @@ class GameScreenRecognizer:
     @classmethod
     def _is_ok_line(cls, value: str) -> bool:
         tokens = cls._normalize(value).split()
-        return any(token in {"ок", "ok", "oк", "0к"} for token in tokens)
+        compact = "".join(tokens)
+        if compact in {"ок", "ok", "oк", "оk", "0к", "0k"}:
+            return True
+        return (
+            len(tokens) == 2
+            and tokens[0] in {"о", "o", "0"}
+            and tokens[1] in {"к", "k"}
+        )
 
     @classmethod
     def _is_activate_line(cls, value: str) -> bool:
@@ -565,7 +572,9 @@ class GameScreenRecognizer:
             except (TypeError, ValueError, KeyError):
                 confidence = -1
             normalized_token = self._normalize(token).replace(" ", "")
-            short_ok_token = normalized_token in {"ок", "ok", "oк", "0к"}
+            short_ok_token = normalized_token in {
+                "ок", "ok", "oк", "оk", "0к", "0k", "о", "o", "0", "к", "k"
+            }
             activate_token = (
                 normalized_token.startswith("активир")
                 or normalized_token.startswith("activate")
@@ -623,6 +632,10 @@ class GameScreenRecognizer:
                 auto_battle.append(match)
             if self._is_ok_line(text):
                 ok_buttons.append(match)
+                logging.info(
+                    "OK candidate recognized: text=%r bounds=(%s,%s,%s,%s) confidence=%.2f",
+                    text, match.x, match.y, match.width, match.height, match.score,
+                )
             if self._is_activate_line(text):
                 activate_buttons.append(match)
             if self._is_claim_line(text):
