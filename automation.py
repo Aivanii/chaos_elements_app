@@ -1761,9 +1761,9 @@ class DungeonAutomation:
                     if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
-                        delay = random.uniform(0.25, 0.45)
+                        delay = random.uniform(0.12, 0.25)
                 else:
-                    delay = random.uniform(0.5, 2.0)
+                    delay = random.uniform(0.20, 0.75)
                 deadline = time.monotonic() + delay
                 self.on_countdown(delay)
                 while not self._stop.is_set() and not self._paused.is_set():
@@ -2107,7 +2107,7 @@ class DungeonAutomation:
                     self._click_sent_at = time.monotonic()
                     self._auto_battle_pending = True
                     self._auto_battle_stage = "auto"
-                    auto_battle_delay = random.uniform(0.2, 0.95)
+                    auto_battle_delay = random.uniform(0.12, 0.40)
                     self._auto_battle_due_at = self._click_sent_at + auto_battle_delay
                     self._auto_battle_deadline = self._auto_battle_due_at + 10.0
                     self.on_countdown(auto_battle_delay)
