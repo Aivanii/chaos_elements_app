@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: build-windows-exe
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -58,6 +60,17 @@ jobs:
             'Настройки и журналы сохраняются в профиле пользователя Windows.'
           ) | Set-Content -Encoding UTF8 package/README_WINDOWS.txt
           Compress-Archive -Path package/* -DestinationPath ChaosElements_Windows_x64.zip -Force
+
+      - name: Publish package into repository
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path releases | Out-Null
+          Copy-Item -Force ChaosElements_Windows_x64.zip releases/ChaosElements_Windows_x64.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add releases/ChaosElements_Windows_x64.zip
+          git commit -m "Add Windows x64 portable build"
+          git push origin HEAD:build-windows-exe
 
       - name: Upload standalone EXE
         uses: actions/upload-artifact@v4
