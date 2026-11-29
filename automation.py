@@ -1008,6 +1008,16 @@ class GameScreenRecognizer:
             if self._is_enter_battle_line(text):
                 enter_battle_buttons.append(match)
 
+        if detect_claim and not claim_buttons:
+            # Reuse the current frame instead of launching Tesseract again.
+            claim_buttons.extend(
+                Match(
+                    match.x + origin_x, match.y + origin_y,
+                    match.width, match.height, match.score,
+                )
+                for match in self._claim_matches_from_ocr_data(data, scale)
+            )
+
         if not ok_buttons:
             # Reuse split "О" + "К" glyphs from the current OCR result.
             ok_buttons.extend(
@@ -1317,7 +1327,7 @@ class GameScreenRecognizer:
             if not button_candidates:
                 return None
             pad_x = max(140, int(width * 0.14))
-            pad_y = max(150, int(height * 0.22))
+            pad_y = max(200, int(height * 0.30))
             return (
                 max(0, min(button.x - pad_x for button in button_candidates)),
                 max(0, min(button.y - pad_y for button in button_candidates)),
