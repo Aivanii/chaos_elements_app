@@ -28,10 +28,10 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller
 
-      - name: Build Windows application
+      - name: Build standalone Windows application
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --windowed --name ChaosElements `
+          pyinstaller --noconfirm --clean --onefile --windowed --name ChaosElements `
             --collect-all cv2 `
             --collect-all numpy `
             --collect-all PIL `
@@ -42,25 +42,32 @@ jobs:
             --hidden-import pynput.mouse._win32 `
             main.py
 
-      - name: Assemble portable folder
+      - name: Assemble portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path package | Out-Null
-          Copy-Item -Recurse -Force dist/ChaosElements package/ChaosElements
+          Copy-Item -Force dist/ChaosElements.exe package/ChaosElements.exe
           Copy-Item -Force install_ocr_windows.bat, install_ocr_windows.ps1 package/
           @(
             'Chaos Elements — Windows x64'
             ''
-            '1. Распакуйте весь архив в отдельную папку.'
-            '2. Один раз запустите install_ocr_windows.bat и дождитесь установки Tesseract OCR с русским языковым пакетом.'
-            '3. Запускайте ChaosElements/ChaosElements.exe.'
-            ''
-            'Не перемещайте отдельный EXE из папки ChaosElements: рядом находятся необходимые библиотеки приложения.'
+            'Один файл ChaosElements.exe содержит приложение и необходимые Python-библиотеки.'
+            'Один раз запустите install_ocr_windows.bat для установки Tesseract OCR с русским языковым пакетом.'
+            'После этого запускайте ChaosElements.exe.'
+            'Сам EXE можно хранить отдельно от установщика OCR.'
             'Настройки и журналы сохраняются в профиле пользователя Windows.'
           ) | Set-Content -Encoding UTF8 package/README_WINDOWS.txt
           Compress-Archive -Path package/* -DestinationPath ChaosElements_Windows_x64.zip -Force
 
-      - name: Upload Windows build
+      - name: Upload standalone EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChaosElements_EXE
+          path: dist/ChaosElements.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: ChaosElements_Windows_x64
