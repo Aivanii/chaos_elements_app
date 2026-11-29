@@ -38,6 +38,7 @@ class ScanResult:
     auto_battle_buttons: tuple[Match, ...] = ()
     ok_buttons: tuple[Match, ...] = ()
     activate_buttons: tuple[Match, ...] = ()
+    claim_buttons: tuple[Match, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -512,8 +513,19 @@ class GameScreenRecognizer:
             or SequenceMatcher(None, compact, "активируй").ratio() >= 0.76
         )
 
+    @classmethod
+    def _is_claim_line(cls, value: str) -> bool:
+        from difflib import SequenceMatcher
+
+        tokens = cls._normalize(value).split()
+        if any(token.startswith(("забрат", "забер")) for token in tokens):
+            return True
+        compact = "".join(tokens)
+        return SequenceMatcher(None, compact, "забрать").ratio() >= 0.76
+
     def _ocr(self, screenshot) -> tuple[
         dict[str, tuple[Match, ...]],
+        tuple[Match, ...],
         tuple[Match, ...],
         tuple[Match, ...],
         tuple[Match, ...],
@@ -558,7 +570,16 @@ class GameScreenRecognizer:
                 normalized_token.startswith("активир")
                 or normalized_token.startswith("activate")
             )
-            if not token or (confidence < 12 and not short_ok_token and not activate_token):
+            claim_token = (
+                normalized_token.startswith("забрат")
+                or normalized_token.startswith("забер")
+            )
+            if not token or (
+                confidence < 12
+                and not short_ok_token
+                and not activate_token
+                and not claim_token
+            ):
                 continue
             key = (
                 int(data["block_num"][i]),
@@ -571,6 +592,7 @@ class GameScreenRecognizer:
         auto_battle: list[Match] = []
         ok_buttons: list[Match] = []
         activate_buttons: list[Match] = []
+        claim_buttons: list[Match] = []
         for indices in groups.values():
             text = " ".join((data["text"][i] or "").strip() for i in indices)
             left = min(int(data["left"][i]) for i in indices)
@@ -603,6 +625,8 @@ class GameScreenRecognizer:
                 ok_buttons.append(match)
             if self._is_activate_line(text):
                 activate_buttons.append(match)
+            if self._is_claim_line(text):
+                claim_buttons.append(match)
 
         clean_elements = {key: tuple(value) for key, value in elements.items() if value}
         auto_battle.sort(key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True)
@@ -610,11 +634,15 @@ class GameScreenRecognizer:
         activate_buttons.sort(
             key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True
         )
+        claim_buttons.sort(
+            key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True
+        )
         return (
             clean_elements,
             tuple(auto_battle),
             tuple(ok_buttons),
             tuple(activate_buttons),
+            tuple(claim_buttons),
         )
 
     def _find_attack_buttons(self, screenshot) -> tuple[Match, ...]:
@@ -750,7 +778,7 @@ class GameScreenRecognizer:
         return ()
 
     def scan(self, screenshot) -> ScanResult:
-        elements, auto_battle_text, ok_buttons, activate_buttons = self._ocr(screenshot)
+        elements, auto_battle_text, ok_buttons, activate_buttons, claim_buttons = self._ocr(screenshot)
         raw_buttons = self._find_attack_buttons(screenshot)
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
@@ -773,7 +801,7 @@ class GameScreenRecognizer:
                 buttons.append(button)
         return ScanResult(
             tuple(buttons), elements, screenshot.size,
-            auto_battle_buttons, ok_buttons, activate_buttons,
+            auto_battle_buttons, ok_buttons, activate_buttons, claim_buttons,
         )
 
 def choose_decision(result: ScanResult, order: Iterable[str],
@@ -1463,6 +1491,12 @@ class DungeonAutomation:
                     outline="#74F0A5", width=4,
                 )
                 draw.text((match.x, max(0, match.y - 20)), f"ACTIVATE {index}", fill="#74F0A5")
+            for index, match in enumerate(result.claim_buttons, start=1):
+                draw.rectangle(
+                    (match.x, match.y, match.x + match.width, match.y + match.height),
+                    outline="#63D7FF", width=4,
+                )
+                draw.text((match.x, max(0, match.y - 20)), f"CLAIM {index}", fill="#63D7FF")
             if target is not None:
                 x, y = target
 
@@ -1650,6 +1684,12 @@ class DungeonAutomation:
                             [(m.x, m.y, m.width, m.height, round(m.score, 2))
                              for m in result.activate_buttons],
                         )
+                    if result.claim_buttons:
+                        logging.info(
+                            "Claim text detected anywhere on screen: %s",
+                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                             for m in result.claim_buttons],
+                        )
 
                     if self._auto_battle_pending:
                         now = time.monotonic()
@@ -1793,19 +1833,13 @@ class DungeonAutomation:
                                 )
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
-                                self._auto_battle_pending = False
-                                self._auto_battle_stage = None
-                                self._completed_cycles = 0
-                                self._auto_battle_due_at = None
-                                self._auto_battle_deadline = None
-                                self._waiting_transition = False
-                                self._last_choice_signature = None
-                                self._click_sent_at = None
+                                self._auto_battle_stage = "claim"
+                                self._auto_battle_deadline = time.monotonic() + 30.0
                                 logging.info(
-                                    "Activate button clicked; five-cycle batch completed, counter reset"
+                                    "Activate button clicked; waiting for Claim anywhere on screen"
                                 )
                                 self.on_status(
-                                    "«Активировать» нажато • счётчик сброшен, начинаю новые 5 циклов"
+                                    "«Активировать» нажато • ищу «Забрать» по всему экрану"
                                 )
                                 continue
 
@@ -1822,6 +1856,55 @@ class DungeonAutomation:
                                     f"за 30 секунд. Диагностика: {debug_path}"
                                 )
                             self.on_status("Ищу «Активировать» по всему экрану…")
+                            continue
+
+                        if stage == "claim":
+                            if result.claim_buttons:
+                                claim_button = max(
+                                    result.claim_buttons,
+                                    key=lambda item: (item.score, item.center[1], item.center[0]),
+                                )
+                                self.on_status("Найдена кнопка «Забрать»")
+                                self._move_and_click(
+                                    screenshot=screenshot,
+                                    result=result,
+                                    target_pixel=claim_button.center,
+                                    screen_size=screen_size,
+                                    mac_display=mac_display,
+                                    pyautogui=pyautogui,
+                                    label="Забрать",
+                                )
+                                if self._paused.is_set() or self._stop.is_set():
+                                    continue
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._completed_cycles = 0
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._last_choice_signature = None
+                                self._click_sent_at = None
+                                logging.info(
+                                    "Claim button clicked; five-cycle batch completed, counter reset"
+                                )
+                                self.on_status(
+                                    "«Забрать» нажато • счётчик сброшен, начинаю новые 5 циклов"
+                                )
+                                continue
+
+                            if self._auto_battle_deadline and now >= self._auto_battle_deadline:
+                                debug_path = self._save_scan_debug(screenshot, result)
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._click_sent_at = None
+                                raise RuntimeError(
+                                    "После нажатия «Активировать» не появилась кнопка «Забрать» "
+                                    f"за 30 секунд. Диагностика: {debug_path}"
+                                )
+                            self.on_status("Ищу «Забрать» по всему экрану…")
                             continue
 
                         raise RuntimeError(f"Неизвестный этап автоматизации: {stage}")
