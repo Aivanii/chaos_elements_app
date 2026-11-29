@@ -769,6 +769,9 @@ class GameScreenRecognizer:
     ) -> tuple[Match, ...]:
         width, height = screenshot.size
 
+        # Keep the detector inside the central reward dialog. This prevents
+        # unrelated UI (for example, desktop or Discord notifications) from
+        # becoming a Claim target.
         dialog_left = width * 0.46
         dialog_right = width * 0.82
         dialog_top = height * 0.52
@@ -797,72 +800,68 @@ class GameScreenRecognizer:
                 [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
             )
 
-        matched: list[tuple[Match, Match]] = []
+        # A Claim target is valid only when the OCR label is actually inside
+        # a detected green button. Do not fall back to clicking the text box
+        # itself or to guessing a button from a fixed screen coordinate.
+        matched_by_button: dict[tuple[int, int, int, int], tuple[float, Match, Match]] = {}
         for text_match in modal_text_matches:
             tx, ty = text_match.center
             for button in candidates:
-                margin_x = max(12, int(button.width * 0.22))
-                margin_y = max(9, int(button.height * 0.38))
-                if (
+                margin_x = max(4, int(button.width * 0.06))
+                margin_y = max(3, int(button.height * 0.08))
+                inside_button = (
                     button.x - margin_x <= tx <= button.x + button.width + margin_x
                     and button.y - margin_y <= ty <= button.y + button.height + margin_y
-                ):
-                    matched.append((button, text_match))
+                )
+                if not inside_button:
+                    continue
 
-        if matched:
-            selected_button, selected_text = max(
-                matched,
-                key=lambda pair: (
-                    pair[0].width * pair[0].height,
-                    -abs(pair[0].center[0] - pair[1].center[0])
-                    -abs(pair[0].center[1] - pair[1].center[1]),
-                ),
-            )
+                # Prefer the button whose center best matches the text center.
+                distance = (
+                    abs(button.center[0] - tx) / max(1, button.width)
+                    + abs(button.center[1] - ty) / max(1, button.height)
+                )
+                key = (button.x, button.y, button.width, button.height)
+                previous = matched_by_button.get(key)
+                if previous is None or distance < previous[0]:
+                    matched_by_button[key] = (distance, button, text_match)
+
+        matched = sorted(matched_by_button.values(), key=lambda item: item[0])
+        if len(matched) == 1:
+            distance, selected_button, selected_text = matched[0]
             logging.info(
-                "Claim matched green reward button: button=(%s,%s,%s,%s), text=%s, "
-                "modal_text_matches=%s, green_candidates=%s",
+                "Claim confirmed: OCR label is inside green reward button; "
+                "button=(%s,%s,%s,%s), text=%s, normalized_distance=%.3f",
                 selected_button.x, selected_button.y,
                 selected_button.width, selected_button.height,
-                selected_text.center, len(modal_text_matches), len(candidates),
+                selected_text.center, distance,
             )
             return (selected_button,)
 
-        if len(modal_text_matches) == 1:
-            selected = modal_text_matches[0]
-            logging.warning(
-                "Claim OCR found one label inside the reward dialog; clicking its center: "
-                "bounds=(%s,%s,%s,%s)",
-                selected.x, selected.y, selected.width, selected.height,
-            )
-            return (selected,)
-
-        target_x = width * 0.635
-        target_y = height * 0.692
-        if candidates:
-            ordered = sorted(
-                candidates,
-                key=lambda button: (
-                    abs(button.center[0] - target_x) / max(1, width)
-                    + abs(button.center[1] - target_y) / max(1, height)
-                ),
-            )
-            selected = ordered[0]
-            distance = (
-                abs(selected.center[0] - target_x) / max(1, width)
-                + abs(selected.center[1] - target_y) / max(1, height)
-            )
-            if distance <= 0.13:
-                logging.warning(
-                    "Claim text not recognized; using green button in reward dialog area: "
-                    "bounds=(%s,%s,%s,%s), distance=%.4f, candidates=%s",
-                    selected.x, selected.y, selected.width, selected.height,
-                    distance, len(candidates),
+        if len(matched) > 1:
+            best_distance, best_button, best_text = matched[0]
+            second_distance = matched[1][0]
+            if second_distance - best_distance >= 0.12:
+                logging.info(
+                    "Claim selected by unambiguous OCR-to-button match: "
+                    "button=(%s,%s,%s,%s), text=%s, best=%.3f second=%.3f",
+                    best_button.x, best_button.y, best_button.width, best_button.height,
+                    best_text.center, best_distance, second_distance,
                 )
-                return (selected,)
+                return (best_button,)
+
+            logging.warning(
+                "Several green buttons overlap the Claim OCR target; refusing ambiguous click: %s",
+                [
+                    (round(distance, 3), (button.x, button.y, button.width, button.height))
+                    for distance, button, _text in matched
+                ],
+            )
+            return ()
 
         logging.debug(
-            "Claim target not found in reward dialog: modal_OCR=%s ignored_OCR=%s "
-            "green_candidates=%s",
+            "Claim target not confirmed; waiting for a frame with both OCR text and its green button: "
+            "modal_OCR=%s ignored_OCR=%s green_candidates=%s",
             [(m.x, m.y, m.width, m.height) for m in modal_text_matches],
             [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
             [(m.x, m.y, m.width, m.height) for m in candidates],
