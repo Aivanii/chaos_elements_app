@@ -613,9 +613,103 @@ class GameScreenRecognizer:
             deduped.append(match)
         return tuple(deduped)
 
+    @staticmethod
+    def _find_auto_battle_buttons(
+        screenshot,
+        green_buttons: tuple[Match, ...],
+        text_matches: tuple[Match, ...],
+    ) -> tuple[Match, ...]:
+        width, height = screenshot.size
+        candidates = [
+            match for match in green_buttons
+            if match.center[0] >= width * 0.74
+            and height * 0.58 <= match.center[1] <= height * 0.95
+            and match.width >= width * 0.055
+            and match.height >= height * 0.025
+            and 2.2 <= match.width / max(1, match.height) <= 6.2
+        ]
+
+        for text_match in text_matches:
+            tx, ty = text_match.center
+            matching_buttons = [
+                button for button in candidates
+                if button.x - 18 <= tx <= button.x + button.width + 18
+                and button.y - 16 <= ty <= button.y + button.height + 16
+            ]
+            if matching_buttons:
+                selected = min(
+                    matching_buttons,
+                    key=lambda button: (
+                        abs(button.center[0] - tx) + abs(button.center[1] - ty)
+                    ),
+                )
+                logging.info(
+                    "Auto-battle OCR text matched green button: bounds=(%s,%s,%s,%s)",
+                    selected.x, selected.y, selected.width, selected.height,
+                )
+                return (selected,)
+
+        if text_matches:
+            return text_matches
+
+        upper_zone = [
+            match for match in candidates
+            if width * 0.76 <= match.center[0] <= width * 0.98
+            and height * 0.66 <= match.center[1] <= height * 0.82
+        ]
+        if len(upper_zone) == 1:
+            selected = upper_zone[0]
+            logging.info(
+                "Auto-battle detected by green button position: bounds=(%s,%s,%s,%s)",
+                selected.x, selected.y, selected.width, selected.height,
+            )
+            return (selected,)
+
+        ordered = sorted(candidates, key=lambda match: match.center[1])
+        for upper in ordered:
+            for lower in ordered:
+                if lower.center[1] <= upper.center[1]:
+                    continue
+                overlap = max(
+                    0,
+                    min(upper.x + upper.width, lower.x + lower.width)
+                    - max(upper.x, lower.x),
+                ) / max(1, min(upper.width, lower.width))
+                width_similarity = min(upper.width, lower.width) / max(
+                    1, max(upper.width, lower.width)
+                )
+                height_similarity = min(upper.height, lower.height) / max(
+                    1, max(upper.height, lower.height)
+                )
+                gap = lower.y - (upper.y + upper.height)
+                max_height = max(upper.height, lower.height)
+                if (
+                    overlap >= 0.72
+                    and abs(upper.center[0] - lower.center[0]) <= width * 0.035
+                    and width_similarity >= 0.75
+                    and height_similarity >= 0.65
+                    and 0.15 * max_height <= gap <= 2.0 * max_height
+                ):
+                    logging.info(
+                        "Auto-battle detected as upper of two stacked green buttons: "
+                        "upper=(%s,%s,%s,%s), lower=(%s,%s,%s,%s)",
+                        upper.x, upper.y, upper.width, upper.height,
+                        lower.x, lower.y, lower.width, lower.height,
+                    )
+                    return (upper,)
+
+        logging.info(
+            "No safe visual Auto-battle match; green candidates=%s",
+            [(m.x, m.y, m.width, m.height) for m in candidates],
+        )
+        return ()
+
     def scan(self, screenshot) -> ScanResult:
-        elements, auto_battle_buttons = self._ocr(screenshot)
+        elements, auto_battle_text = self._ocr(screenshot)
         raw_buttons = self._find_attack_buttons(screenshot)
+        auto_battle_buttons = self._find_auto_battle_buttons(
+            screenshot, raw_buttons, auto_battle_text
+        )
 
 
         buttons = []
