@@ -869,7 +869,11 @@ class GameScreenRecognizer:
         )
         return ()
 
-    def _ocr(self, screenshot, detect_claim: bool = False) -> tuple[
+    def _ocr(
+        self, screenshot, detect_claim: bool = False,
+        region: tuple[int, int, int, int] | None = None,
+        mode: str = "full", psm: int = 11,
+    ) -> tuple[
         dict[str, tuple[Match, ...]],
         tuple[Match, ...],
         tuple[Match, ...],
@@ -880,26 +884,41 @@ class GameScreenRecognizer:
         if not self.ready or self._pytesseract is None:
             raise RuntimeError(self._init_error or "Tesseract OCR недоступен")
 
-        from PIL import Image, ImageOps, ImageEnhance, ImageFilter
+        from PIL import Image, ImageOps
         import pytesseract
 
 
+        screen_width, screen_height = screenshot.size
         image = screenshot.convert("RGB")
-        scale = 1.45
+        origin_x = origin_y = 0
+        if region is not None:
+            left, top, right, bottom = (int(value) for value in region)
+            left = max(0, min(screen_width - 1, left))
+            top = max(0, min(screen_height - 1, top))
+            right = max(left + 1, min(screen_width, right))
+            bottom = max(top + 1, min(screen_height, bottom))
+            origin_x, origin_y = left, top
+            image = image.crop((left, top, right, bottom))
+
+        # Analyze only the active game area instead of enlarging the whole display.
+        scale = 1.15
         working = image.resize(
             (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
-            Image.Resampling.LANCZOS,
+            Image.Resampling.BILINEAR,
         )
         working = ImageOps.grayscale(working)
-        working = ImageOps.autocontrast(working, cutoff=1)
-        working = ImageEnhance.Contrast(working).enhance(1.25)
-        working = working.filter(ImageFilter.SHARPEN)
 
+        ocr_started = time.perf_counter()
         data = self._pytesseract.image_to_data(
             working,
             lang="rus+eng" if "eng" in self._available_languages else "rus",
-            config=(f"{self._tessdata_config} --oem 1 --psm 11 -c preserve_interword_spaces=1").strip(),
+            config=(f"{self._tessdata_config} --oem 1 --psm {psm} -c preserve_interword_spaces=1").strip(),
             output_type=pytesseract.Output.DICT,
+        )
+        logging.debug(
+            "OCR mode=%s region=%s image=%sx%s elapsed_ms=%.1f",
+            mode, region, image.width, image.height,
+            (time.perf_counter() - ocr_started) * 1000.0,
         )
 
 
@@ -962,7 +981,7 @@ class GameScreenRecognizer:
                     pass
             confidence = sum(confidence_values) / max(1, len(confidence_values)) / 100.0
             match = Match(
-                round(left / scale), round(top / scale),
+                round(left / scale) + origin_x, round(top / scale) + origin_y,
                 max(1, round((right - left) / scale)),
                 max(1, round((bottom - top) / scale)),
                 max(0.0, min(1.0, confidence)),
@@ -973,7 +992,7 @@ class GameScreenRecognizer:
                 elements[element].append(match)
 
             center_x, center_y = match.center
-            in_lower_right = center_x >= image.width * 0.48 and center_y >= image.height * 0.48
+            in_lower_right = center_x >= screen_width * 0.48 and center_y >= screen_height * 0.48
             if in_lower_right and self._is_auto_battle_line(text):
                 auto_battle.append(match)
             if self._is_ok_line(text):
@@ -990,59 +1009,14 @@ class GameScreenRecognizer:
                 enter_battle_buttons.append(match)
 
         if not ok_buttons:
-            ok_buttons.extend(self._ok_matches_from_ocr_data(data, scale))
-
-        if detect_claim and not claim_buttons:
-            for page_mode in (6, 12):
-                try:
-                    claim_data = self._pytesseract.image_to_data(
-                        working,
-                        lang="rus+eng" if "eng" in self._available_languages else "rus",
-                        config=(
-                            f"{self._tessdata_config} --oem 1 --psm {page_mode} "
-                            "-c preserve_interword_spaces=1"
-                        ).strip(),
-                        output_type=pytesseract.Output.DICT,
-                    )
-                    claim_matches = self._claim_matches_from_ocr_data(claim_data, scale)
-                    if claim_matches:
-                        claim_buttons.extend(claim_matches)
-                        logging.info(
-                            "Claim found by fallback OCR psm=%s: %s",
-                            page_mode,
-                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
-                             for m in claim_matches],
-                        )
-                        break
-                except Exception:
-                    logging.exception("Fallback OCR for Claim failed; psm=%s", page_mode)
-
-        if not ok_buttons:
-            for page_mode in (6, 12):
-                try:
-                    fallback_data = self._pytesseract.image_to_data(
-                        working,
-                        lang="rus+eng" if "eng" in self._available_languages else "rus",
-                        config=(
-                            f"{self._tessdata_config} --oem 1 --psm {page_mode} "
-                            "-c preserve_interword_spaces=1"
-                        ).strip(),
-                        output_type=pytesseract.Output.DICT,
-                    )
-                    fallback_matches = self._ok_matches_from_ocr_data(
-                        fallback_data, scale
-                    )
-                    if fallback_matches:
-                        ok_buttons.extend(fallback_matches)
-                        logging.info(
-                            "OK found by fallback OCR psm=%s: %s",
-                            page_mode,
-                            [(m.x, m.y, m.width, m.height, round(m.score, 2))
-                             for m in fallback_matches],
-                        )
-                        break
-                except Exception:
-                    logging.exception("Fallback OCR for OK failed; psm=%s", page_mode)
+            # Reuse split "О" + "К" glyphs from the current OCR result.
+            ok_buttons.extend(
+                Match(
+                    match.x + origin_x, match.y + origin_y,
+                    match.width, match.height, match.score,
+                )
+                for match in self._ok_matches_from_ocr_data(data, scale)
+            )
 
         clean_elements = {key: tuple(value) for key, value in elements.items() if value}
         auto_battle.sort(key=lambda item: (item.score, item.center[1], item.center[0]), reverse=True)
@@ -1326,12 +1300,83 @@ class GameScreenRecognizer:
             )
         return ()
 
-    def scan(self, screenshot, detect_claim: bool = False) -> ScanResult:
-        (
-            elements, auto_battle_text, ok_text_matches,
-            activate_buttons, claim_buttons, enter_battle_text_matches,
-        ) = self._ocr(screenshot, detect_claim=detect_claim)
+    @staticmethod
+    def _ocr_region_for_mode(
+        screenshot, green_buttons: tuple[Match, ...], mode: str,
+    ) -> tuple[int, int, int, int] | None:
+        width, height = screenshot.size
+        button_candidates = [
+            button for button in green_buttons
+            if button.width >= width * 0.055
+            and button.height >= height * 0.025
+            and 2.2 <= button.width / max(1, button.height) <= 6.2
+        ]
+
+        if mode == "choices":
+            # The titan-element labels sit immediately above the green attack controls.
+            if not button_candidates:
+                return None
+            pad_x = max(140, int(width * 0.14))
+            pad_y = max(150, int(height * 0.22))
+            return (
+                max(0, min(button.x - pad_x for button in button_candidates)),
+                max(0, min(button.y - pad_y for button in button_candidates)),
+                min(width, max(button.x + button.width + pad_x for button in button_candidates)),
+                min(height, max(button.y + max(8, int(button.height * 0.22))
+                                for button in button_candidates)),
+            )
+
+        if mode == "enter_battle":
+            # Search only around plausible green CTA buttons.
+            if button_candidates:
+                pad_x = max(24, int(width * 0.035))
+                pad_y = max(12, int(height * 0.035))
+                return (
+                    max(0, min(button.x - pad_x for button in button_candidates)),
+                    max(0, min(button.y - pad_y for button in button_candidates)),
+                    min(width, max(button.x + button.width + pad_x for button in button_candidates)),
+                    min(height, max(button.y + button.height + pad_y for button in button_candidates)),
+                )
+            return (int(width * 0.18), int(height * 0.25),
+                    int(width * 0.82), int(height * 0.95))
+
+        regions = {
+            "auto": (0.52, 0.50, 1.00, 1.00),
+            "ok": (0.40, 0.62, 0.90, 0.99),
+            "activate": (0.18, 0.20, 0.82, 0.88),
+            "claim": (0.43, 0.47, 0.85, 0.90),
+        }
+        if mode in regions:
+            left, top, right, bottom = regions[mode]
+            return (
+                int(width * left), int(height * top),
+                int(width * right), int(height * bottom),
+            )
+
+        return (0, 0, width, height)
+
+    def scan(
+        self, screenshot, detect_claim: bool = False, mode: str | None = None,
+    ) -> ScanResult:
         raw_buttons = self._find_attack_buttons(screenshot)
+        scan_mode = mode or ("claim" if detect_claim else "full")
+        region = self._ocr_region_for_mode(screenshot, raw_buttons, scan_mode)
+        if region is None:
+            elements = {}
+            auto_battle_text = ()
+            ok_text_matches = ()
+            activate_buttons = ()
+            claim_buttons = ()
+            enter_battle_text_matches = ()
+        else:
+            (
+                elements, auto_battle_text, ok_text_matches,
+                activate_buttons, claim_buttons, enter_battle_text_matches,
+            ) = self._ocr(
+                screenshot, detect_claim=detect_claim,
+                region=region, mode=scan_mode,
+                psm=6 if scan_mode in {"ok", "activate", "claim"} else 11,
+            )
         auto_battle_buttons = self._find_auto_battle_buttons(
             screenshot, raw_buttons, auto_battle_text
         )
@@ -2256,8 +2301,13 @@ class DungeonAutomation:
                         self._auto_battle_pending
                         and self._auto_battle_stage == "claim"
                     )
+                    scan_mode = (
+                        self._auto_battle_stage
+                        if self._auto_battle_pending and self._auto_battle_stage
+                        else "choices"
+                    )
                     result = self.recognizer.scan(
-                        screenshot, detect_claim=detect_claim
+                        screenshot, detect_claim=detect_claim, mode=scan_mode
                     )
                     if (
                         detect_claim
@@ -2329,7 +2379,7 @@ class DungeonAutomation:
                                     assert pyautogui is not None
                                     screenshot = pyautogui.screenshot()
 
-                                result = self.recognizer.scan(screenshot)
+                                result = self.recognizer.scan(screenshot, mode="enter_battle")
                                 if not result.enter_battle_buttons:
                                     logging.info(
                                         "В бой! moved or disappeared during the 1-second settle; "
