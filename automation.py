@@ -2217,7 +2217,7 @@ class DungeonAutomation:
                                 self._waiting_transition = False
                                 self._click_sent_at = None
                                 raise RuntimeError(
-                                    "После нажатия «Активировать» не появилась кнопка «Забрать» "
+                                    "После пятого боя не появилась кнопка «Забрать» "
                                     f"за 30 секунд. Диагностика: {debug_path}"
                                 )
                             self.on_status("Ищу «Забрать» по всему экрану…")
