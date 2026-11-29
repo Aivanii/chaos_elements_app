@@ -42,6 +42,7 @@ class ScanResult:
     enter_battle_buttons: tuple[Match, ...] = ()
     ok_anywhere_buttons: tuple[Match, ...] = ()
     green_button_candidates: tuple[Match, ...] = ()
+    claim_text_matches: tuple[Match, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -841,8 +842,8 @@ class GameScreenRecognizer:
                 )
                 return (selected,)
 
-        logging.warning(
-            "Claim target not found: OCR=%s green=%s modal_green=%s",
+        logging.debug(
+            "Claim target not found on this frame: OCR=%s green=%s modal_green=%s",
             [(m.x, m.y, m.width, m.height) for m in text_matches],
             [(m.x, m.y, m.width, m.height) for m in candidates],
             [(m.x, m.y, m.width, m.height) for m in modal_candidates],
@@ -1348,6 +1349,7 @@ class GameScreenRecognizer:
             tuple(buttons), elements, screenshot.size,
             auto_battle_buttons, ok_buttons, activate_buttons, claim_buttons,
             enter_battle_buttons, ok_anywhere_buttons, raw_buttons,
+            claim_text_matches,
         )
 
 def choose_decision(result: ScanResult, order: Iterable[str],
@@ -2040,12 +2042,18 @@ class DungeonAutomation:
                     outline="#74F0A5", width=4,
                 )
                 draw.text((match.x, max(0, match.y - 20)), f"ACTIVATE {index}", fill="#74F0A5")
+            for index, match in enumerate(result.claim_text_matches, start=1):
+                draw.rectangle(
+                    (match.x, match.y, match.x + match.width, match.y + match.height),
+                    outline="#FF5CC8", width=3,
+                )
+                draw.text((match.x, max(0, match.y - 20)), f"CLAIM OCR {index}", fill="#FF5CC8")
             for index, match in enumerate(result.claim_buttons, start=1):
                 draw.rectangle(
                     (match.x, match.y, match.x + match.width, match.y + match.height),
-                    outline="#63D7FF", width=4,
+                    outline="#63D7FF", width=5,
                 )
-                draw.text((match.x, max(0, match.y - 20)), f"CLAIM {index}", fill="#63D7FF")
+                draw.text((match.x, max(0, match.y - 20)), f"CLAIM TARGET {index}", fill="#63D7FF")
             for index, match in enumerate(result.enter_battle_buttons, start=1):
                 draw.rectangle(
                     (match.x, match.y, match.x + match.width, match.y + match.height),
@@ -2178,6 +2186,7 @@ class DungeonAutomation:
 
             last_ocr_warning = 0.0
             last_no_button_notice = 0.0
+            last_claim_diagnostic = 0.0
             while not self._stop.is_set():
                 if self._paused.is_set():
                     self._stop.wait(0.04)
@@ -2560,6 +2569,20 @@ class DungeonAutomation:
                             self.on_status(
                                 "Ищу «Забрать»: проверяю текст и зелёную кнопку в окне награды…"
                             )
+                            if now - last_claim_diagnostic >= 1.5:
+                                debug_path = self._save_scan_debug(screenshot, result)
+                                logging.warning(
+                                    "Claim is not clickable yet: raw_ocr=%s selected_targets=%s "
+                                    "green_contours=%s debug=%s",
+                                    [(m.x, m.y, m.width, m.height, round(m.score, 2))
+                                     for m in result.claim_text_matches],
+                                    [(m.x, m.y, m.width, m.height)
+                                     for m in result.claim_buttons],
+                                    [(m.x, m.y, m.width, m.height)
+                                     for m in result.green_button_candidates],
+                                    debug_path,
+                                )
+                                last_claim_diagnostic = now
                             continue
 
                         raise RuntimeError(f"Неизвестный этап автоматизации: {stage}")
