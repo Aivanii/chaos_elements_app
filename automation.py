@@ -188,7 +188,7 @@ class MacMainDisplayController:
         self._post_mouse_event(q.kCGEventMouseMoved, global_point)
         return global_point
 
-    def move_to(self, target: tuple[int, int], duration: float = 0.25,
+    def move_to(self, target: tuple[int, int], duration: float = 0.12,
                 should_abort: Callable[[], bool] | None = None) -> None:
 
         start_global = self.position()
@@ -230,7 +230,7 @@ class MacMainDisplayController:
 
         q = self.Quartz
         self._post_mouse_event(q.kCGEventLeftMouseDown, point)
-        time.sleep(0.04)
+        time.sleep(0.03)
         self._post_mouse_event(q.kCGEventLeftMouseUp, point)
 
 
@@ -1934,20 +1934,20 @@ class DungeonAutomation:
 
         if mac_display is not None:
             mac_display.move_to(
-                (x, y), duration=0.25,
+                (x, y), duration=0.12,
                 should_abort=lambda: self._paused.is_set() or self._stop.is_set(),
             )
             if self._paused.is_set() or self._stop.is_set():
                 return mac_display.position()
-            time.sleep(0.04)
+            time.sleep(0.02)
             actual_position = mac_display.position()
         else:
             if pyautogui is None:
                 raise RuntimeError("Модуль управления мышью недоступен")
             pyautogui.moveTo(
-                x, y, duration=0.25, tween=pyautogui.easeInOutQuad
+                x, y, duration=0.12, tween=pyautogui.easeInOutQuad
             )
-            time.sleep(0.05)
+            time.sleep(0.02)
             actual_position = tuple(pyautogui.position())
 
         delta = (abs(actual_position[0] - x), abs(actual_position[1] - y))
@@ -1991,7 +1991,7 @@ class DungeonAutomation:
                 import pyautogui as _pyautogui
                 pyautogui = _pyautogui
                 pyautogui.FAILSAFE = True
-                pyautogui.PAUSE = 0.03
+                pyautogui.PAUSE = 0.01
                 screenshot = pyautogui.screenshot()
 
             last_ocr_warning = 0.0
@@ -2006,16 +2006,16 @@ class DungeonAutomation:
                     if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
-                        delay = random.uniform(0.03, 0.07)
+                        delay = random.uniform(0.02, 0.05)
                 else:
-                    delay = random.uniform(0.05, 0.12)
+                    delay = random.uniform(0.04, 0.08)
                 deadline = time.monotonic() + delay
                 self.on_countdown(delay)
                 while not self._stop.is_set() and not self._paused.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    self._stop.wait(min(0.02, remaining))
+                    self._stop.wait(min(0.01, remaining))
                 if self._stop.is_set():
                     break
                 if self._paused.is_set():
@@ -2211,13 +2211,13 @@ class DungeonAutomation:
                                 )
 
                                 if self._completed_cycles >= 5:
-                                    self._auto_battle_stage = "claim"
+                                    self._auto_battle_stage = "activate"
                                     self._auto_battle_deadline = time.monotonic() + 30.0
                                     logging.info(
-                                        "Five battles completed; waiting for Claim"
+                                        "Five battles completed; waiting for Activate"
                                     )
                                     self.on_status(
-                                        "Пять боёв завершено • ищу «Забрать»"
+                                        "Пять боёв завершено • ищу «Активировать»"
                                     )
                                 else:
                                     completed = self._completed_cycles
@@ -2246,6 +2246,56 @@ class DungeonAutomation:
                             self.on_status("Ищу «ОК» по всему экрану…")
                             continue
 
+                        if stage == "activate":
+                            if result.activate_buttons:
+                                activate_label = max(
+                                    result.activate_buttons,
+                                    key=lambda item: (item.score, item.width * item.height),
+                                )
+                                activate_target = (
+                                    activate_label.center[0],
+                                    min(
+                                        screenshot.height - 1,
+                                        activate_label.center[1] + round(screenshot.height * 0.085),
+                                    ),
+                                )
+                                logging.info(
+                                    "Activate label detected at %s; clicking control below at %s",
+                                    activate_label.center, activate_target,
+                                )
+                                self.on_status("Найдена кнопка «Активировать»")
+                                self._move_and_click(
+                                    screenshot=screenshot,
+                                    result=result,
+                                    target_pixel=activate_target,
+                                    screen_size=screen_size,
+                                    mac_display=mac_display,
+                                    pyautogui=pyautogui,
+                                    label="Активировать",
+                                )
+                                if self._paused.is_set() or self._stop.is_set():
+                                    continue
+                                self._auto_battle_stage = "claim"
+                                self._auto_battle_deadline = time.monotonic() + 30.0
+                                logging.info("Activate clicked; waiting for Claim")
+                                self.on_status("«Активировать» нажато • ищу «Забрать»")
+                                continue
+
+                            if self._auto_battle_deadline and now >= self._auto_battle_deadline:
+                                debug_path = self._save_scan_debug(screenshot, result)
+                                self._auto_battle_pending = False
+                                self._auto_battle_stage = None
+                                self._auto_battle_due_at = None
+                                self._auto_battle_deadline = None
+                                self._waiting_transition = False
+                                self._click_sent_at = None
+                                raise RuntimeError(
+                                    "После пятого боя не найдена кнопка «Активировать» "
+                                    f"за 30 секунд. Диагностика: {debug_path}"
+                                )
+                            self.on_status("Ищу «Активировать» по всему экрану…")
+                            continue
+
                         if stage == "claim":
                             if result.claim_buttons:
                                 claim_button = max(
@@ -2264,10 +2314,18 @@ class DungeonAutomation:
                                 )
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
-                                self._auto_battle_stage = "claim_ok"
+                                self._completed_cycles = 0
+                                self._auto_battle_stage = "enter_battle"
                                 self._auto_battle_deadline = time.monotonic() + 30.0
-                                logging.info("Claim clicked; waiting for reward confirmation OK")
-                                self.on_status("«Забрать» нажато • ищу подтверждающую «ОК»")
+                                self._waiting_transition = False
+                                self._last_choice_signature = None
+                                self._click_sent_at = None
+                                logging.info(
+                                    "Claim clicked; five-battle cycle completed, waiting for В бой!"
+                                )
+                                self.on_status(
+                                    "«Забрать» нажато • начинаю новую серию с «В бой!»"
+                                )
                                 continue
 
                             if self._auto_battle_deadline and now >= self._auto_battle_deadline:
@@ -2283,50 +2341,6 @@ class DungeonAutomation:
                                     f"за 30 секунд. Диагностика: {debug_path}"
                                 )
                             self.on_status("Ищу «Забрать» по всему экрану…")
-                            continue
-
-                        if stage == "claim_ok":
-                            if result.ok_anywhere_buttons:
-                                reward_ok_button = result.ok_anywhere_buttons[0]
-                                self.on_status("Найдена подтверждающая кнопка «ОК»")
-                                self._move_and_click(
-                                    screenshot=screenshot,
-                                    result=result,
-                                    target_pixel=reward_ok_button.center,
-                                    screen_size=screen_size,
-                                    mac_display=mac_display,
-                                    pyautogui=pyautogui,
-                                    label="ОК",
-                                )
-                                if self._paused.is_set() or self._stop.is_set():
-                                    continue
-                                self._completed_cycles = 0
-                                self._auto_battle_stage = "enter_battle"
-                                self._auto_battle_deadline = time.monotonic() + 30.0
-                                self._waiting_transition = False
-                                self._last_choice_signature = None
-                                self._click_sent_at = None
-                                logging.info(
-                                    "Reward OK clicked; five-battle cycle reset, waiting for В бой!"
-                                )
-                                self.on_status(
-                                    "Награда подтверждена • начинаю новую серию с «В бой!»"
-                                )
-                                continue
-
-                            if self._auto_battle_deadline and now >= self._auto_battle_deadline:
-                                debug_path = self._save_scan_debug(screenshot, result)
-                                self._auto_battle_pending = False
-                                self._auto_battle_stage = None
-                                self._auto_battle_due_at = None
-                                self._auto_battle_deadline = None
-                                self._waiting_transition = False
-                                self._click_sent_at = None
-                                raise RuntimeError(
-                                    "После «Забрать» не появилась подтверждающая кнопка «ОК» "
-                                    f"за 30 секунд. Диагностика: {debug_path}"
-                                )
-                            self.on_status("Ищу подтверждающую «ОК» по всему экрану…")
                             continue
 
                         raise RuntimeError(f"Неизвестный этап автоматизации: {stage}")
