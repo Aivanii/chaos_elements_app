@@ -761,110 +761,125 @@ class GameScreenRecognizer:
             ))
         return matches
 
-    @staticmethod
     def _find_claim_button(
+        self,
         screenshot,
         green_buttons: tuple[Match, ...],
         text_matches: tuple[Match, ...],
     ) -> tuple[Match, ...]:
         width, height = screenshot.size
+        cv2, np = self._cv2, self._np
+        if not text_matches:
+            return ()
 
-        # Keep the detector inside the central reward dialog. This prevents
-        # unrelated UI (for example, desktop or Discord notifications) from
-        # becoming a Claim target.
-        dialog_left = width * 0.46
-        dialog_right = width * 0.82
-        dialog_top = height * 0.52
-        dialog_bottom = height * 0.86
-
-        candidates = [
-            button for button in green_buttons
-            if button.width >= max(45, width * 0.045)
-            and button.height >= max(18, height * 0.022)
-            and 1.6 <= button.width / max(1, button.height) <= 6.0
-            and dialog_left <= button.center[0] <= dialog_right
-            and dialog_top <= button.center[1] <= dialog_bottom
-        ]
-        modal_text_matches = [
-            text_match for text_match in text_matches
-            if dialog_left <= text_match.center[0] <= dialog_right
-            and dialog_top <= text_match.center[1] <= dialog_bottom
-        ]
-        ignored_text_matches = [
-            text_match for text_match in text_matches
-            if text_match not in modal_text_matches
-        ]
-        if ignored_text_matches:
-            logging.warning(
-                "Ignoring Claim OCR outside the game reward dialog: %s",
-                [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
+        # Find the green button in a small area around its OCR label.
+        # This follows the reward dialog if it moves and avoids unrelated
+        # green controls elsewhere on the screen.
+        visual: list[tuple[float, Match, Match]] = []
+        if cv2 is not None and np is not None:
+            rgb = np.asarray(screenshot.convert("RGB"))
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            mask = cv2.inRange(
+                hsv,
+                np.array([32, 55, 45], dtype=np.uint8),
+                np.array([102, 255, 255], dtype=np.uint8),
             )
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 7))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
 
-        # A Claim target is valid only when the OCR label is actually inside
-        # a detected green button. Do not fall back to clicking the text box
-        # itself or to guessing a button from a fixed screen coordinate.
-        matched_by_button: dict[tuple[int, int, int, int], tuple[float, Match, Match]] = {}
-        for text_match in modal_text_matches:
-            tx, ty = text_match.center
-            for button in candidates:
-                margin_x = max(4, int(button.width * 0.06))
-                margin_y = max(3, int(button.height * 0.08))
-                inside_button = (
-                    button.x - margin_x <= tx <= button.x + button.width + margin_x
-                    and button.y - margin_y <= ty <= button.y + button.height + margin_y
-                )
-                if not inside_button:
+            for label in text_matches:
+                tx, ty = label.center
+                half_w = max(130, int(label.width * 1.35))
+                half_h = max(58, int(label.height * 2.1))
+                left, top = max(0, tx - half_w), max(0, ty - half_h)
+                right, bottom = min(width, tx + half_w), min(height, ty + half_h)
+                roi = mask[top:bottom, left:right]
+                if roi.size == 0:
                     continue
-
-                # Prefer the button whose center best matches the text center.
-                distance = (
-                    abs(button.center[0] - tx) / max(1, button.width)
-                    + abs(button.center[1] - ty) / max(1, button.height)
+                contours, _ = cv2.findContours(
+                    roi.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
                 )
-                key = (button.x, button.y, button.width, button.height)
-                previous = matched_by_button.get(key)
-                if previous is None or distance < previous[0]:
-                    matched_by_button[key] = (distance, button, text_match)
+                for contour in contours:
+                    x, y, w, h = cv2.boundingRect(contour)
+                    ratio = w / max(1, h)
+                    if (
+                        w < max(70, int(label.width * 1.2))
+                        or h < max(24, int(label.height * 0.85))
+                        or not 1.8 <= ratio <= 5.2
+                        or cv2.contourArea(contour) < max(900, width * height * 0.00045)
+                    ):
+                        continue
+                    button = Match(left + x, top + y, w, h, 0.98)
+                    dx = abs(button.center[0] - tx) / max(1, w)
+                    dy = abs(button.center[1] - ty) / max(1, h)
+                    width_ratio = label.width / max(1, w)
+                    if dx > 0.24 or dy > 0.36 or not 0.30 <= width_ratio <= 0.92:
+                        continue
+                    score = dx + dy + abs(width_ratio - 0.58) * 0.35
+                    visual.append((score, button, label))
 
-        matched = sorted(matched_by_button.values(), key=lambda item: item[0])
-        if len(matched) == 1:
-            distance, selected_button, selected_text = matched[0]
-            logging.info(
-                "Claim confirmed: OCR label is inside green reward button; "
-                "button=(%s,%s,%s,%s), text=%s, normalized_distance=%.3f",
-                selected_button.x, selected_button.y,
-                selected_button.width, selected_button.height,
-                selected_text.center, distance,
-            )
-            return (selected_button,)
+        visual.sort(key=lambda item: item[0])
+        unique: list[tuple[float, Match, Match]] = []
+        for item in visual:
+            button = item[1]
+            if any(
+                abs(button.center[0] - old[1].center[0]) < max(12, button.width * 0.18)
+                and abs(button.center[1] - old[1].center[1]) < max(8, button.height * 0.22)
+                for old in unique
+            ):
+                continue
+            unique.append(item)
 
-        if len(matched) > 1:
-            best_distance, best_button, best_text = matched[0]
-            second_distance = matched[1][0]
-            if second_distance - best_distance >= 0.12:
+        if unique:
+            if len(unique) == 1 or unique[1][0] - unique[0][0] >= 0.14:
+                score, button, label = unique[0]
                 logging.info(
-                    "Claim selected by unambiguous OCR-to-button match: "
-                    "button=(%s,%s,%s,%s), text=%s, best=%.3f second=%.3f",
-                    best_button.x, best_button.y, best_button.width, best_button.height,
-                    best_text.center, best_distance, second_distance,
+                    "Claim button found from local green pixels: label=%s "
+                    "button=(%s,%s,%s,%s) score=%.3f frame=%sx%s",
+                    label.center, button.x, button.y, button.width, button.height,
+                    score, width, height,
                 )
-                return (best_button,)
-
+                return (button,)
             logging.warning(
-                "Several green buttons overlap the Claim OCR target; refusing ambiguous click: %s",
-                [
-                    (round(distance, 3), (button.x, button.y, button.width, button.height))
-                    for distance, button, _text in matched
-                ],
+                "Several green button shapes near Claim OCR; refusing ambiguous click: %s",
+                [(round(score, 3), (b.x, b.y, b.width, b.height))
+                 for score, b, _label in unique[:4]],
             )
             return ()
 
-        logging.debug(
-            "Claim target not confirmed; waiting for a frame with both OCR text and its green button: "
-            "modal_OCR=%s ignored_OCR=%s green_candidates=%s",
-            [(m.x, m.y, m.width, m.height) for m in modal_text_matches],
-            [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
-            [(m.x, m.y, m.width, m.height) for m in candidates],
+        # Fallback only when the OCR center lies well inside one green contour.
+        fallback: list[tuple[float, Match, Match]] = []
+        for label in text_matches:
+            tx, ty = label.center
+            for button in green_buttons:
+                if (
+                    button.width < max(70, int(label.width * 1.2))
+                    or button.height < max(24, int(label.height * 0.85))
+                    or not 1.8 <= button.width / max(1, button.height) <= 5.2
+                ):
+                    continue
+                dx = abs(button.center[0] - tx) / max(1, button.width)
+                dy = abs(button.center[1] - ty) / max(1, button.height)
+                width_ratio = label.width / max(1, button.width)
+                if dx <= 0.24 and dy <= 0.36 and 0.30 <= width_ratio <= 0.92:
+                    fallback.append((dx + dy, button, label))
+
+        fallback.sort(key=lambda item: item[0])
+        if fallback and (
+            len(fallback) == 1 or fallback[1][0] - fallback[0][0] >= 0.14
+        ):
+            score, button, label = fallback[0]
+            logging.info(
+                "Claim matched inside general green contour: label=%s "
+                "button=(%s,%s,%s,%s) score=%.3f",
+                label.center, button.x, button.y, button.width, button.height, score,
+            )
+            return (button,)
+
+        logging.warning(
+            "Claim target not safely identified; no click. OCR=%s green_contours=%s",
+            [(m.x, m.y, m.width, m.height) for m in text_matches],
+            [(m.x, m.y, m.width, m.height) for m in green_buttons],
         )
         return ()
 
@@ -2752,13 +2767,13 @@ class DungeonAutomation:
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
                                 self._auto_battle_stage = "claim"
-                                self._auto_battle_due_at = time.monotonic() + 1.0
-                                self._auto_battle_deadline = time.monotonic() + 31.0
+                                self._auto_battle_due_at = time.monotonic() + 2.0
+                                self._auto_battle_deadline = time.monotonic() + 32.0
                                 logging.info(
-                                    "Activate clicked; waiting 1 second before the first Claim screenshot"
+                                    "Activate clicked; waiting 2 seconds before the first Claim screenshot"
                                 )
                                 self.on_status(
-                                    "«Активировать» нажато • жду 1 секунду перед снимком «Забрать»"
+                                    "«Активировать» нажато • жду 2 секунды перед снимком «Забрать»"
                                 )
                                 continue
 
