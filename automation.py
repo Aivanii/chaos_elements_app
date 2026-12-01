@@ -995,6 +995,233 @@ class GameScreenRecognizer:
         )
         return selected
 
+    def detect_terminal_state(
+        self, screenshot,
+    ) -> tuple[str, str, tuple[int, int, int, int]] | None:
+        """
+        Detect a lost battle independently of the active OCR region.
+        Returns ("defeat"|"dead", recognized_text, bounds) when a terminal
+        state is visible. Red text is OCR-checked so unrelated red artwork
+        cannot stop the automation.
+        """
+        if (
+            not self.ready or self._pytesseract is None
+            or self._cv2 is None or self._np is None
+        ):
+            return None
+
+        from difflib import SequenceMatcher
+        from PIL import Image, ImageOps
+
+        cv2, np = self._cv2, self._np
+        width, height = screenshot.size
+        try:
+            rgb = np.asarray(screenshot.convert("RGB"))
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+
+            red_low = cv2.bitwise_or(
+                cv2.inRange(
+                    hsv, np.array([0, 85, 55], dtype=np.uint8),
+                    np.array([13, 255, 255], dtype=np.uint8),
+                ),
+                cv2.inRange(
+                    hsv, np.array([167, 85, 55], dtype=np.uint8),
+                    np.array([179, 255, 255], dtype=np.uint8),
+                ),
+            )
+
+            def ocr_region(bounds, psm: int, scale: int) -> str:
+                left, top, right, bottom = bounds
+                left = max(0, min(width - 1, int(left)))
+                top = max(0, min(height - 1, int(top)))
+                right = max(left + 1, min(width, int(right)))
+                bottom = max(top + 1, min(height, int(bottom)))
+                crop = screenshot.crop((left, top, right, bottom))
+                crop = ImageOps.autocontrast(crop.convert("L"))
+                crop = crop.resize(
+                    (max(1, crop.width * scale), max(1, crop.height * scale)),
+                    Image.Resampling.LANCZOS,
+                )
+                config = (
+                    f"{self._tessdata_config} --oem 1 --psm {psm}"
+                ).strip()
+                return self._pytesseract.image_to_string(
+                    crop,
+                    lang="rus",
+                    config=config,
+                )
+
+            def is_defeat_text(value: str) -> bool:
+                normalized = self._normalize(value)
+                compact = normalized.replace(" ", "")
+                if "поражен" in compact:
+                    return True
+                return any(
+                    SequenceMatcher(None, token, "поражение").ratio() >= 0.74
+                    for token in normalized.split()
+                )
+
+            # "ПОРАЖЕНИЕ" is white text on a wide red banner. Find broad red
+            # regions first, then OCR only bright text rows contained in them.
+            _, _, red_stats, _ = cv2.connectedComponentsWithStats(red_low, 8)
+            banner_regions = []
+            for x, y, w, h, area in red_stats[1:]:
+                x, y, w, h, area = map(int, (x, y, w, h, area))
+                if (
+                    w >= width * 0.20
+                    and h >= height * 0.08
+                    and w / max(1, h) >= 2.0
+                    and area >= width * height * 0.005
+                    and width * 0.20 <= x + w / 2 <= width * 0.80
+                ):
+                    banner_regions.append((x, y, w, h, area))
+
+            if banner_regions:
+                white_mask = cv2.inRange(
+                    hsv,
+                    np.array([0, 0, 150], dtype=np.uint8),
+                    np.array([179, 105, 255], dtype=np.uint8),
+                )
+                for bx, by, bw, bh, _ in sorted(
+                    banner_regions, key=lambda item: item[4], reverse=True
+                ):
+                    white_roi = white_mask[by:by + bh, bx:bx + bw]
+                    _, _, white_stats, _ = cv2.connectedComponentsWithStats(
+                        white_roi, 8
+                    )
+                    text_components = []
+                    for x, y, w, h, area in white_stats[1:]:
+                        x, y, w, h, area = map(int, (x, y, w, h, area))
+                        if (
+                            h >= max(6, int(height * 0.012))
+                            and h <= height * 0.10
+                            and w >= 2
+                            and area >= 8
+                        ):
+                            text_components.append((bx + x, by + y, w, h))
+
+                    rows: list[list[tuple[int, int, int, int]]] = []
+                    for component in sorted(
+                        text_components, key=lambda item: item[1] + item[3] / 2
+                    ):
+                        _, y, _, h = component
+                        center_y = y + h / 2
+                        row_index = None
+                        for index, row in enumerate(rows):
+                            row_center = sum(
+                                item[1] + item[3] / 2 for item in row
+                            ) / len(row)
+                            if abs(center_y - row_center) <= max(
+                                7, int(height * 0.02)
+                            ):
+                                row_index = index
+                                break
+                        if row_index is None:
+                            rows.append([component])
+                        else:
+                            rows[row_index].append(component)
+
+                    for row in rows:
+                        left = min(item[0] for item in row)
+                        top = min(item[1] for item in row)
+                        right = max(item[0] + item[2] for item in row)
+                        bottom = max(item[1] + item[3] for item in row)
+                        if (
+                            right - left < width * 0.10
+                            or bottom - top < height * 0.012
+                        ):
+                            continue
+                        pad_x = max(8, int((right - left) * 0.03))
+                        pad_y = max(7, int((bottom - top) * 0.22))
+                        bounds = (
+                            left - pad_x, top - pad_y,
+                            right + pad_x, bottom + pad_y,
+                        )
+                        recognized = ocr_region(bounds, psm=7, scale=2)
+                        if is_defeat_text(recognized):
+                            match_bounds = (left, top, right - left, bottom - top)
+                            logging.warning(
+                                "Defeat screen detected: OCR=%r bounds=%s",
+                                recognized.strip(), match_bounds,
+                            )
+                            return ("defeat", recognized.strip(), match_bounds)
+
+            # Hero death labels are bright red. Use both a broad red mask and
+            # a brighter mask: the latter separates letters that touch red
+            # artwork in the background. Only OCR compact text-shaped regions.
+            red_bright = cv2.bitwise_or(
+                cv2.inRange(
+                    hsv, np.array([0, 95, 90], dtype=np.uint8),
+                    np.array([13, 255, 255], dtype=np.uint8),
+                ),
+                cv2.inRange(
+                    hsv, np.array([167, 95, 90], dtype=np.uint8),
+                    np.array([179, 255, 255], dtype=np.uint8),
+                ),
+            )
+            candidates: list[tuple[int, int, int, int, int]] = []
+            for mask in (red_low, red_bright):
+                _, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+                for x, y, w, h, area in stats[1:]:
+                    x, y, w, h, area = map(int, (x, y, w, h, area))
+                    if not (
+                        w >= max(16, int(width * 0.012))
+                        and w <= width * 0.18
+                        and h >= max(7, int(height * 0.008))
+                        and h <= height * 0.10
+                        and 1.0 <= w / max(1, h) <= 8.5
+                        and area >= max(50, int(width * height * 0.00008))
+                    ):
+                        continue
+                    duplicate = False
+                    for px, py, pw, ph, _ in candidates:
+                        ix = max(0, min(x + w, px + pw) - max(x, px))
+                        iy = max(0, min(y + h, py + ph) - max(y, py))
+                        intersection = ix * iy
+                        union = w * h + pw * ph - intersection
+                        if union > 0 and intersection / union >= 0.18:
+                            duplicate = True
+                            break
+                    if not duplicate:
+                        candidates.append((x, y, w, h, area))
+
+            # Text-like aspect ratios are checked first; cap OCR attempts to
+            # avoid slowing normal play when unrelated red UI details exist.
+            candidates.sort(
+                key=lambda item: (
+                    abs(item[3] / max(1, height) - 0.025)
+                    + abs(item[2] / max(1, item[3]) - 3.0) * 0.01,
+                    -item[4],
+                )
+            )
+            for x, y, w, h, area in candidates[:16]:
+                pad_x = max(5, int(w * 0.13))
+                pad_y = max(5, int(h * 0.30))
+                bounds = (
+                    x - pad_x, y - pad_y,
+                    x + w + pad_x, y + h + pad_y,
+                )
+                recognized = ocr_region(bounds, psm=6, scale=3)
+                normalized = self._normalize(recognized)
+                dead_tokens = [
+                    token for token in normalized.split()
+                    if len(token) >= 3 and (
+                        token.startswith("мертв")
+                        or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
+                    )
+                ]
+                if dead_tokens:
+                    match_bounds = (x, y, w, h)
+                    logging.warning(
+                        "Dead hero label detected: OCR=%r matched=%s bounds=%s",
+                        recognized.strip(), dead_tokens, match_bounds,
+                    )
+                    return ("dead", recognized.strip(), match_bounds)
+
+        except Exception:
+            logging.exception("Could not check the screen for defeat/dead labels")
+        return None
+
     def _ocr(
         self, screenshot, detect_claim: bool = False,
         region: tuple[int, int, int, int] | None = None,
@@ -2388,6 +2615,7 @@ class DungeonAutomation:
             last_ocr_warning = 0.0
             last_no_button_notice = 0.0
             last_claim_diagnostic = 0.0
+            next_terminal_check = 0.0
             while not self._stop.is_set():
                 if self._paused.is_set():
                     self._stop.wait(0.04)
@@ -2433,6 +2661,33 @@ class DungeonAutomation:
                         assert pyautogui is not None
                         screenshot = pyautogui.screenshot()
                         screen_size = tuple(pyautogui.size())
+
+                    now = time.monotonic()
+                    if now >= next_terminal_check:
+                        next_terminal_check = now + 0.35
+                        terminal = self.recognizer.detect_terminal_state(screenshot)
+                        if terminal is not None:
+                            terminal_kind, recognized_text, bounds = terminal
+                            self._paused.set()
+                            self._auto_battle_pending = False
+                            self._auto_battle_stage = None
+                            self._auto_battle_due_at = None
+                            self._auto_battle_deadline = None
+                            self._waiting_transition = False
+                            self._last_choice_signature = None
+                            self._click_sent_at = None
+                            if terminal_kind == "defeat":
+                                message = "Обнаружено «ПОРАЖЕНИЕ» • автоматизация остановлена"
+                            else:
+                                message = "Обнаружен красный статус «МЁРТВ» • автоматизация остановлена"
+                            logging.warning(
+                                "%s: OCR=%r bounds=%s; automation paused without clicking",
+                                message, recognized_text, bounds,
+                            )
+                            self.on_countdown(None)
+                            self.on_state("paused")
+                            self.on_status(message)
+                            continue
 
                     detect_claim = (
                         self._auto_battle_pending
