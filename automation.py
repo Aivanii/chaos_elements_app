@@ -769,105 +769,71 @@ class GameScreenRecognizer:
     ) -> tuple[Match, ...]:
         width, height = screenshot.size
 
-        # Keep the detector inside the central reward dialog. This prevents
-        # unrelated UI (for example, desktop or Discord notifications) from
-        # becoming a Claim target.
-        dialog_left = width * 0.46
-        dialog_right = width * 0.82
-        dialog_top = height * 0.52
-        dialog_bottom = height * 0.86
-
+        # The reward dialog is centered. Only consider large, horizontal green
+        # controls in its central/right area; this excludes the Discord toast
+        # and unrelated green details elsewhere on the desktop.
         candidates = [
             button for button in green_buttons
-            if button.width >= max(45, width * 0.045)
-            and button.height >= max(18, height * 0.022)
-            and 1.6 <= button.width / max(1, button.height) <= 6.0
-            and dialog_left <= button.center[0] <= dialog_right
-            and dialog_top <= button.center[1] <= dialog_bottom
+            if button.width >= max(70, width * 0.065)
+            and button.height >= max(20, height * 0.025)
+            and 1.8 <= button.width / max(1, button.height) <= 5.2
+            and width * 0.38 <= button.center[0] <= width * 0.88
+            and height * 0.35 <= button.center[1] <= height * 0.93
         ]
-        modal_text_matches = [
-            text_match for text_match in text_matches
-            if dialog_left <= text_match.center[0] <= dialog_right
-            and dialog_top <= text_match.center[1] <= dialog_bottom
-        ]
-        ignored_text_matches = [
-            text_match for text_match in text_matches
-            if text_match not in modal_text_matches
-        ]
-        if ignored_text_matches:
-            logging.warning(
-                "Ignoring Claim OCR outside the game reward dialog: %s",
-                [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
-            )
 
-        # A Claim target is valid only when the OCR label is actually inside
-        # a detected green button. Do not fall back to clicking the text box
-        # itself or to guessing a button from a fixed screen coordinate.
-        matched_by_button: dict[tuple[int, int, int, int], tuple[float, Match, Match]] = {}
-        for text_match in modal_text_matches:
+        # OCR is useful to disambiguate multiple buttons, but must not be a
+        # prerequisite when the reward dialog contains exactly one plausible
+        # green CTA. Tesseract can miss the stylized text or see the same word
+        # in an unrelated desktop notification.
+        if len(candidates) == 1:
+            selected = candidates[0]
+            logging.info(
+                "Claim selected by unique green reward button; OCR labels=%s "
+                "button=(%s,%s,%s,%s) frame=%sx%s",
+                [(m.x, m.y, m.width, m.height) for m in text_matches],
+                selected.x, selected.y, selected.width, selected.height,
+                width, height,
+            )
+            return (selected,)
+
+        matched: list[tuple[float, Match, Match]] = []
+        for text_match in text_matches:
             tx, ty = text_match.center
             for button in candidates:
                 margin_x = max(4, int(button.width * 0.06))
                 margin_y = max(3, int(button.height * 0.08))
-                inside_button = (
+                if not (
                     button.x - margin_x <= tx <= button.x + button.width + margin_x
                     and button.y - margin_y <= ty <= button.y + button.height + margin_y
-                )
-                if not inside_button:
+                ):
                     continue
-
-                # Prefer the button whose center best matches the text center.
                 distance = (
                     abs(button.center[0] - tx) / max(1, button.width)
                     + abs(button.center[1] - ty) / max(1, button.height)
                 )
-                key = (button.x, button.y, button.width, button.height)
-                previous = matched_by_button.get(key)
-                if previous is None or distance < previous[0]:
-                    matched_by_button[key] = (distance, button, text_match)
+                matched.append((distance, button, text_match))
 
-        matched = sorted(matched_by_button.values(), key=lambda item: item[0])
-        if len(matched) == 1:
-            distance, selected_button, selected_text = matched[0]
-            logging.info(
-                "Claim confirmed: OCR label is inside green reward button; "
-                "button=(%s,%s,%s,%s), text=%s, normalized_distance=%.3f",
-                selected_button.x, selected_button.y,
-                selected_button.width, selected_button.height,
-                selected_text.center, distance,
-            )
-            return (selected_button,)
-
-        if len(matched) > 1:
-            best_distance, best_button, best_text = matched[0]
-            second_distance = matched[1][0]
-            if second_distance - best_distance >= 0.12:
+        matched.sort(key=lambda item: item[0])
+        if matched:
+            best_distance, selected, selected_text = matched[0]
+            if len(matched) == 1 or matched[1][0] - best_distance >= 0.12:
                 logging.info(
-                    "Claim selected by unambiguous OCR-to-button match: "
-                    "button=(%s,%s,%s,%s), text=%s, best=%.3f second=%.3f",
-                    best_button.x, best_button.y, best_button.width, best_button.height,
-                    best_text.center, best_distance, second_distance,
+                    "Claim selected by OCR inside green button: label=%s "
+                    "button=(%s,%s,%s,%s) distance=%.3f",
+                    selected_text.center, selected.x, selected.y,
+                    selected.width, selected.height, best_distance,
                 )
-                return (best_button,)
+                return (selected,)
 
-            logging.warning(
-                "Several green buttons overlap the Claim OCR target; refusing ambiguous click: %s",
-                [
-                    (round(distance, 3), (button.x, button.y, button.width, button.height))
-                    for distance, button, _text in matched
-                ],
-            )
-            return ()
-
-        logging.debug(
-            "Claim target not confirmed; waiting for a frame with both OCR text and its green button: "
-            "modal_OCR=%s ignored_OCR=%s green_candidates=%s",
-            [(m.x, m.y, m.width, m.height) for m in modal_text_matches],
-            [(m.x, m.y, m.width, m.height) for m in ignored_text_matches],
+        logging.warning(
+            "Claim target not safely identified; no click. "
+            "OCR=%s green_candidates=%s",
+            [(m.x, m.y, m.width, m.height) for m in text_matches],
             [(m.x, m.y, m.width, m.height) for m in candidates],
         )
         return ()
 
+    
     def _find_activate_button(
         self, screenshot, text_label: Match,
     ) -> Match | None:
