@@ -1159,6 +1159,27 @@ class GameScreenRecognizer:
                     np.array([179, 255, 255], dtype=np.uint8),
                 ),
             )
+            def ocr_red_mask_region(bounds) -> str:
+                left, top, right, bottom = bounds
+                left = max(0, min(width - 1, int(left)))
+                top = max(0, min(height - 1, int(top)))
+                right = max(left + 1, min(width, int(right)))
+                bottom = max(top + 1, min(height, int(bottom)))
+                red_crop = red_bright[top:bottom, left:right]
+                if int(np.count_nonzero(red_crop)) < 40:
+                    return ""
+                crop = Image.fromarray(red_crop)
+                crop = crop.resize(
+                    (max(1, crop.width * 3), max(1, crop.height * 3)),
+                    Image.Resampling.LANCZOS,
+                )
+                config = (
+                    f"{self._tessdata_config} --oem 1 --psm 6"
+                ).strip()
+                return self._pytesseract.image_to_string(
+                    crop, lang="rus", config=config,
+                )
+
             candidates: list[tuple[int, int, int, int, int]] = []
             for mask in (red_low, red_bright):
                 _, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
@@ -1202,14 +1223,32 @@ class GameScreenRecognizer:
                     x + w + pad_x, y + h + pad_y,
                 )
                 recognized = ocr_region(bounds, psm=6, scale=3)
-                normalized = self._normalize(recognized)
-                dead_tokens = [
-                    token for token in normalized.split()
-                    if len(token) >= 3 and (
-                        token.startswith("мертв")
-                        or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
-                    )
-                ]
+
+                def find_dead_tokens(value: str) -> list[str]:
+                    normalized = self._normalize(value)
+                    return [
+                        token for token in normalized.split()
+                        if len(token) >= 3 and (
+                            token.startswith("мертв")
+                            or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
+                        )
+                    ]
+
+                dead_tokens = find_dead_tokens(recognized)
+                if not dead_tokens:
+                    # On some portraits the red letters blend into red artwork.
+                    # OCR the isolated red pixels rather than the full-color
+                    # background; this keeps the whole word readable.
+                    mask_text = ocr_red_mask_region(bounds)
+                    mask_dead_tokens = find_dead_tokens(mask_text)
+                    if mask_dead_tokens:
+                        recognized = mask_text
+                        dead_tokens = mask_dead_tokens
+                        logging.info(
+                            "Dead label recognized from isolated red pixels: OCR=%r",
+                            mask_text.strip(),
+                        )
+
                 if dead_tokens:
                     match_bounds = (x, y, w, h)
                     logging.warning(
