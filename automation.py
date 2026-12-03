@@ -639,17 +639,25 @@ class GameScreenRecognizer:
 
     @classmethod
     def _is_enter_battle_line(cls, value: str) -> bool:
+        from difflib import SequenceMatcher
+
         tokens = cls._normalize(value).split()
         compact = "".join(tokens)
-        if compact.startswith("вбой") or compact.startswith("вбои"):
+        if compact.startswith(("вбой", "вбои", "в6ой", "в6ои")):
             return True
 
-        has_in = any(token in {"в", "b", "v"} for token in tokens)
+        # Tesseract often drops the tiny first "В" and leaves only "БОЙ".
+        # This recognizer is only used during the dedicated Enter Battle stage.
         has_battle = any(
             token.startswith(("бой", "бои", "boi", "boy"))
+            or (
+                len(token) <= 4
+                and SequenceMatcher(None, token, "бой").ratio() >= 0.66
+            )
             for token in tokens
         )
-        return has_in and has_battle
+        has_in = any(token in {"в", "b", "v", "6"} for token in tokens)
+        return has_battle and (has_in or len(compact) <= 5)
 
     @staticmethod
     def _find_enter_battle_buttons(
@@ -1729,18 +1737,10 @@ class GameScreenRecognizer:
             )
 
         if mode == "enter_battle":
-            # Search only around plausible green CTA buttons.
-            if button_candidates:
-                pad_x = max(24, int(width * 0.035))
-                pad_y = max(12, int(height * 0.035))
-                return (
-                    max(0, min(button.x - pad_x for button in button_candidates)),
-                    max(0, min(button.y - pad_y for button in button_candidates)),
-                    min(width, max(button.x + button.width + pad_x for button in button_candidates)),
-                    min(height, max(button.y + button.height + pad_y for button in button_candidates)),
-                )
-            return (int(width * 0.18), int(height * 0.25),
-                    int(width * 0.82), int(height * 0.95))
+            # The CTA can move and its green shade is not always detected
+            # (brightness, translation, browser scaling). Always OCR the full
+            # game frame instead of cropping around unrelated green shapes.
+            return (0, 0, width, height)
 
         regions = {
             "auto": (0.52, 0.50, 1.00, 1.00),
