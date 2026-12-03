@@ -1005,7 +1005,7 @@ class GameScreenRecognizer:
         return selected
 
     def detect_terminal_state(
-        self, screenshot,
+        self, screenshot, *, strict: bool = False,
     ) -> tuple[str, str, tuple[int, int, int, int]] | None:
         """
         Detect a lost battle independently of the active OCR region.
@@ -1017,6 +1017,10 @@ class GameScreenRecognizer:
             not self.ready or self._pytesseract is None
             or self._cv2 is None or self._np is None
         ):
+            if strict:
+                raise RuntimeError(
+                    self._init_error or "OCR недоступен для проверки экрана перед нажатием «ОК»"
+                )
             return None
 
         from difflib import SequenceMatcher
@@ -1232,6 +1236,8 @@ class GameScreenRecognizer:
 
         except Exception:
             logging.exception("Could not check the screen for defeat/dead labels")
+            if strict:
+                raise
         return None
 
     def _ocr(
@@ -2547,6 +2553,32 @@ class DungeonAutomation:
             logging.exception("Could not save annotated screen frame")
             return None
 
+    def _pause_for_terminal_state(
+        self, terminal, *, click_suppressed: bool = False,
+    ) -> None:
+        terminal_kind, recognized_text, bounds = terminal
+        self._paused.set()
+        self._auto_battle_pending = False
+        self._auto_battle_stage = None
+        self._auto_battle_due_at = None
+        self._auto_battle_deadline = None
+        self._waiting_transition = False
+        self._last_choice_signature = None
+        self._click_sent_at = None
+        if terminal_kind == "defeat":
+            message = "Обнаружено «ПОРАЖЕНИЕ» • автоматизация остановлена"
+        else:
+            message = "Обнаружен красный статус «МЁРТВ» • автоматизация остановлена"
+        if click_suppressed:
+            message += " • клик «ОК» отменён"
+        logging.warning(
+            "%s: OCR=%r bounds=%s; no further clicks will be sent",
+            message, recognized_text, bounds,
+        )
+        self.on_countdown(None)
+        self.on_state("paused")
+        self.on_status(message)
+
     def _move_and_click(
         self, *, screenshot, result: ScanResult, target_pixel: tuple[int, int],
         screen_size: tuple[int, int] | None, mac_display, pyautogui, label: str,
@@ -2657,26 +2689,7 @@ class DungeonAutomation:
                         terminal = None
                     terminal_future = None
                     if terminal is not None:
-                        terminal_kind, recognized_text, bounds = terminal
-                        self._paused.set()
-                        self._auto_battle_pending = False
-                        self._auto_battle_stage = None
-                        self._auto_battle_due_at = None
-                        self._auto_battle_deadline = None
-                        self._waiting_transition = False
-                        self._last_choice_signature = None
-                        self._click_sent_at = None
-                        if terminal_kind == "defeat":
-                            message = "Обнаружено «ПОРАЖЕНИЕ» • автоматизация остановлена"
-                        else:
-                            message = "Обнаружен красный статус «МЁРТВ» • автоматизация остановлена"
-                        logging.warning(
-                            "%s: OCR=%r bounds=%s; automation paused without clicking",
-                            message, recognized_text, bounds,
-                        )
-                        self.on_countdown(None)
-                        self.on_state("paused")
-                        self.on_status(message)
+                        self._pause_for_terminal_state(terminal)
                         continue
 
                 now = time.monotonic()
@@ -2922,6 +2935,37 @@ class DungeonAutomation:
 
                         if stage == "ok":
                             if result.ok_buttons:
+                                try:
+                                    terminal = self.recognizer.detect_terminal_state(
+                                        screenshot, strict=True
+                                    )
+                                except Exception as exc:
+                                    self._paused.set()
+                                    self._auto_battle_pending = False
+                                    self._auto_battle_stage = None
+                                    self._auto_battle_due_at = None
+                                    self._auto_battle_deadline = None
+                                    self._waiting_transition = False
+                                    self._last_choice_signature = None
+                                    self._click_sent_at = None
+                                    message = (
+                                        "Не удалось проверить экран на «ПОРАЖЕНИЕ»/«МЁРТВ» "
+                                        "• клик «ОК» отменён, автоматизация остановлена"
+                                    )
+                                    logging.exception(
+                                        "OK click blocked because terminal-state verification failed: %s",
+                                        exc,
+                                    )
+                                    self.on_countdown(None)
+                                    self.on_state("paused")
+                                    self.on_status(message)
+                                    continue
+                                if terminal is not None:
+                                    self._pause_for_terminal_state(
+                                        terminal, click_suppressed=True
+                                    )
+                                    continue
+
                                 ok_button = result.ok_buttons[0]
                                 self.on_status("Найдена кнопка «ОК»")
                                 self._move_and_click(
@@ -3056,15 +3100,17 @@ class DungeonAutomation:
                                     continue
                                 self._completed_cycles = 0
                                 self._auto_battle_stage = "enter_battle"
-                                self._auto_battle_deadline = time.monotonic() + 30.0
+                                self._auto_battle_due_at = time.monotonic() + 1.0
+                                self._auto_battle_deadline = time.monotonic() + 31.0
                                 self._waiting_transition = False
                                 self._last_choice_signature = None
                                 self._click_sent_at = None
                                 logging.info(
-                                    "Claim clicked; five-battle cycle completed, waiting for В бой!"
+                                    "Claim clicked; waiting 1 second before taking the next screenshot "
+                                    "and searching for В бой!"
                                 )
                                 self.on_status(
-                                    "«Забрать» нажато • начинаю новую серию с «В бой!»"
+                                    "«Забрать» нажато • жду 1 секунду перед следующим действием"
                                 )
                                 continue
 
