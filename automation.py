@@ -1168,11 +1168,13 @@ class GameScreenRecognizer:
                 ),
             )
 
-            search_left = int(width * 0.12)
-            search_right = int(width * 0.88)
-            search_top = int(height * 0.34)
-            search_bottom = int(height * 0.82)
-            red_roi = red_bright[search_top:search_bottom, search_left:search_right]
+            # The status may be shown in any part of the game window, not
+            # only below the hero portraits. Scan the full frame.
+            search_left = 0
+            search_right = width
+            search_top = 0
+            search_bottom = height
+            red_roi = red_bright
             red_pixel_count = int(np.count_nonzero(red_roi))
 
             # Skip OCR entirely when the portrait/status area contains almost
@@ -1195,13 +1197,24 @@ class GameScreenRecognizer:
                     config=config,
                 )
                 normalized = self._normalize(recognized)
+                # Tesseract can return visually similar Latin glyphs
+                # (MEPTB) instead of Cyrillic characters. Convert them and
+                # also check joined fragments such as "МЕ РТВ".
+                visual_normalized = normalized.translate(str.maketrans({
+                    "m": "м", "e": "е", "p": "р", "t": "т", "b": "в",
+                    "o": "о", "c": "с", "x": "х", "a": "а", "y": "у",
+                    "k": "к", "h": "н",
+                }))
+                normalized_tokens = visual_normalized.split()
                 dead_tokens = [
-                    token for token in normalized.split()
+                    token for token in normalized_tokens
                     if len(token) >= 3 and (
-                        token.startswith("мертв")
-                        or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
+                        "мертв" in token
+                        or SequenceMatcher(None, token, "мертв").ratio() >= 0.62
                     )
                 ]
+                if not dead_tokens and "мертв" in "".join(normalized_tokens):
+                    dead_tokens = ["мертв (склеено из фрагментов)"]
                 if dead_tokens:
                     match_bounds = (
                         search_left, search_top,
@@ -1209,8 +1222,8 @@ class GameScreenRecognizer:
                         search_bottom - search_top,
                     )
                     logging.warning(
-                        "Dead hero label detected from red mask: OCR=%r "
-                        "matched=%s red_pixels=%s bounds=%s",
+                        "Dead hero label detected anywhere on screen: OCR=%r "
+                        "matched=%s red_pixels=%s frame_bounds=%s",
                         recognized.strip(), dead_tokens, red_pixel_count,
                         match_bounds,
                     )
