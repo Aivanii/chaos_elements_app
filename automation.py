@@ -1154,9 +1154,9 @@ class GameScreenRecognizer:
                             )
                             return ("defeat", recognized.strip(), match_bounds)
 
-            # Hero death labels are bright red. Use both a broad red mask and
-            # a brighter mask: the latter separates letters that touch red
-            # artwork in the background. Only OCR compact text-shaped regions.
+            # Dead status labels appear in red below the hero portraits.
+            # OCR the isolated red layer for this whole band in one Tesseract
+            # pass instead of launching a process for each red component.
             red_bright = cv2.bitwise_or(
                 cv2.inRange(
                     hsv, np.array([0, 95, 90], dtype=np.uint8),
@@ -1167,101 +1167,52 @@ class GameScreenRecognizer:
                     np.array([179, 255, 255], dtype=np.uint8),
                 ),
             )
-            def ocr_red_mask_region(bounds) -> str:
-                left, top, right, bottom = bounds
-                left = max(0, min(width - 1, int(left)))
-                top = max(0, min(height - 1, int(top)))
-                right = max(left + 1, min(width, int(right)))
-                bottom = max(top + 1, min(height, int(bottom)))
-                red_crop = red_bright[top:bottom, left:right]
-                if int(np.count_nonzero(red_crop)) < 40:
-                    return ""
-                crop = Image.fromarray(red_crop)
-                crop = crop.resize(
-                    (max(1, crop.width * 3), max(1, crop.height * 3)),
-                    Image.Resampling.LANCZOS,
+
+            search_left = int(width * 0.12)
+            search_right = int(width * 0.88)
+            search_top = int(height * 0.34)
+            search_bottom = int(height * 0.82)
+            red_roi = red_bright[search_top:search_bottom, search_left:search_right]
+            red_pixel_count = int(np.count_nonzero(red_roi))
+
+            # Skip OCR entirely when the portrait/status area contains almost
+            # no red pixels. This check is cheap and runs on a small ROI.
+            min_red_pixels = max(80, int(red_roi.size * 0.00012))
+            if red_pixel_count >= min_red_pixels:
+                isolated_red = cv2.bitwise_not(red_roi)
+                isolated_red = cv2.resize(
+                    isolated_red,
+                    (max(1, int(isolated_red.shape[1] * 1.3)),
+                     max(1, int(isolated_red.shape[0] * 1.3))),
+                    interpolation=cv2.INTER_CUBIC,
                 )
                 config = (
                     f"{self._tessdata_config} --oem 1 --psm 6"
                 ).strip()
-                return self._pytesseract.image_to_string(
-                    crop, lang="rus", config=config,
+                recognized = self._pytesseract.image_to_string(
+                    Image.fromarray(isolated_red),
+                    lang="rus",
+                    config=config,
                 )
-
-            candidates: list[tuple[int, int, int, int, int]] = []
-            for mask in (red_low, red_bright):
-                _, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-                for x, y, w, h, area in stats[1:]:
-                    x, y, w, h, area = map(int, (x, y, w, h, area))
-                    if not (
-                        w >= max(16, int(width * 0.012))
-                        and w <= width * 0.18
-                        and h >= max(7, int(height * 0.008))
-                        and h <= height * 0.10
-                        and 1.0 <= w / max(1, h) <= 8.5
-                        and area >= max(50, int(width * height * 0.00008))
-                    ):
-                        continue
-                    duplicate = False
-                    for px, py, pw, ph, _ in candidates:
-                        ix = max(0, min(x + w, px + pw) - max(x, px))
-                        iy = max(0, min(y + h, py + ph) - max(y, py))
-                        intersection = ix * iy
-                        union = w * h + pw * ph - intersection
-                        if union > 0 and intersection / union >= 0.18:
-                            duplicate = True
-                            break
-                    if not duplicate:
-                        candidates.append((x, y, w, h, area))
-
-            # Text-like aspect ratios are checked first; cap OCR attempts to
-            # avoid slowing normal play when unrelated red UI details exist.
-            candidates.sort(
-                key=lambda item: (
-                    abs(item[3] / max(1, height) - 0.025)
-                    + abs(item[2] / max(1, item[3]) - 3.0) * 0.01,
-                    -item[4],
-                )
-            )
-            for x, y, w, h, area in candidates[:16]:
-                pad_x = max(5, int(w * 0.13))
-                pad_y = max(5, int(h * 0.30))
-                bounds = (
-                    x - pad_x, y - pad_y,
-                    x + w + pad_x, y + h + pad_y,
-                )
-                recognized = ocr_region(bounds, psm=6, scale=3)
-
-                def find_dead_tokens(value: str) -> list[str]:
-                    normalized = self._normalize(value)
-                    return [
-                        token for token in normalized.split()
-                        if len(token) >= 3 and (
-                            token.startswith("мертв")
-                            or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
-                        )
-                    ]
-
-                dead_tokens = find_dead_tokens(recognized)
-                if not dead_tokens:
-                    # On some portraits the red letters blend into red artwork.
-                    # OCR the isolated red pixels rather than the full-color
-                    # background; this keeps the whole word readable.
-                    mask_text = ocr_red_mask_region(bounds)
-                    mask_dead_tokens = find_dead_tokens(mask_text)
-                    if mask_dead_tokens:
-                        recognized = mask_text
-                        dead_tokens = mask_dead_tokens
-                        logging.info(
-                            "Dead label recognized from isolated red pixels: OCR=%r",
-                            mask_text.strip(),
-                        )
-
+                normalized = self._normalize(recognized)
+                dead_tokens = [
+                    token for token in normalized.split()
+                    if len(token) >= 3 and (
+                        token.startswith("мертв")
+                        or SequenceMatcher(None, token, "мертв").ratio() >= 0.68
+                    )
+                ]
                 if dead_tokens:
-                    match_bounds = (x, y, w, h)
+                    match_bounds = (
+                        search_left, search_top,
+                        search_right - search_left,
+                        search_bottom - search_top,
+                    )
                     logging.warning(
-                        "Dead hero label detected: OCR=%r matched=%s bounds=%s",
-                        recognized.strip(), dead_tokens, match_bounds,
+                        "Dead hero label detected from red mask: OCR=%r "
+                        "matched=%s red_pixels=%s bounds=%s",
+                        recognized.strip(), dead_tokens, red_pixel_count,
+                        match_bounds,
                     )
                     return ("dead", recognized.strip(), match_bounds)
 
@@ -2591,7 +2542,7 @@ class DungeonAutomation:
 
         if mac_display is not None:
             mac_display.move_to(
-                (x, y), duration=0.12,
+                (x, y), duration=0.09,
                 should_abort=lambda: self._paused.is_set() or self._stop.is_set(),
             )
             if self._paused.is_set() or self._stop.is_set():
@@ -2602,7 +2553,7 @@ class DungeonAutomation:
             if pyautogui is None:
                 raise RuntimeError("Модуль управления мышью недоступен")
             pyautogui.moveTo(
-                x, y, duration=0.12, tween=pyautogui.easeInOutQuad
+                x, y, duration=0.09, tween=pyautogui.easeInOutQuad
             )
             time.sleep(0.02)
             actual_position = tuple(pyautogui.position())
@@ -2665,9 +2616,9 @@ class DungeonAutomation:
                     if self._auto_battle_due_at and now < self._auto_battle_due_at:
                         delay = self._auto_battle_due_at - now
                     else:
-                        delay = random.uniform(0.02, 0.05)
+                        delay = random.uniform(0.015, 0.035)
                 else:
-                    delay = random.uniform(0.04, 0.08)
+                    delay = random.uniform(0.025, 0.05)
                 deadline = time.monotonic() + delay
                 self.on_countdown(delay)
                 while not self._stop.is_set() and not self._paused.is_set():
@@ -2703,8 +2654,14 @@ class DungeonAutomation:
 
                     now = time.monotonic()
                     if now >= next_terminal_check:
-                        next_terminal_check = now + 0.35
+                        next_terminal_check = now + 0.90
+                        terminal_started = time.perf_counter()
                         terminal = self.recognizer.detect_terminal_state(screenshot)
+                        logging.debug(
+                            "Terminal-state check elapsed_ms=%.1f detected=%s",
+                            (time.perf_counter() - terminal_started) * 1000.0,
+                            terminal[0] if terminal else "none",
+                        )
                         if terminal is not None:
                             terminal_kind, recognized_text, bounds = terminal
                             self._paused.set()
@@ -2747,7 +2704,7 @@ class DungeonAutomation:
                     ):
                         self._auto_battle_due_at = None
                         logging.info("Initial Claim screenshot completed after the 1-second delay")
-                    logging.info(
+                    logging.debug(
                         "Screen scan: frame=%sx%s logical_screen=%s target_display=%s attack_buttons=%s elements=%s",
                         screenshot.width, screenshot.height, screen_size,
                         mac_display.description if mac_display else "PyAutoGUI default",
@@ -2799,9 +2756,9 @@ class DungeonAutomation:
                         if stage == "enter_battle":
                             if result.enter_battle_buttons:
                                 self.on_status(
-                                    "«В бой!» обнаружена • жду 1 секунду и обновляю снимок"
+                                    "«В бой!» обнаружена • проверяю свежий кадр"
                                 )
-                                if self._stop.wait(1.0) or self._paused.is_set():
+                                if self._stop.wait(0.15) or self._paused.is_set():
                                     continue
 
                                 if mac_display is not None:
@@ -2813,7 +2770,7 @@ class DungeonAutomation:
                                 result = self.recognizer.scan(screenshot, mode="enter_battle")
                                 if not result.enter_battle_buttons:
                                     logging.info(
-                                        "В бой! moved or disappeared during the 1-second settle; "
+                                        "В бой! moved or disappeared during the 0.15-second settle; "
                                         "waiting for a fresh detection"
                                     )
                                     self.on_status(
@@ -2823,12 +2780,12 @@ class DungeonAutomation:
 
                                 enter_button = result.enter_battle_buttons[0]
                                 logging.info(
-                                    "Fresh В бой! frame captured after 1-second delay; "
+                                    "Fresh В бой! frame captured after 0.15-second settle; "
                                     "selected bounds=(%s,%s,%s,%s)",
                                     enter_button.x, enter_button.y,
                                     enter_button.width, enter_button.height,
                                 )
-                                self.on_status("Найдена кнопка «В бой!» на свежем снимке")
+                                self.on_status("Найдена кнопка «В бой!» на свежем кадре")
                                 self._move_and_click(
                                     screenshot=screenshot,
                                     result=result,
@@ -3160,7 +3117,7 @@ class DungeonAutomation:
                     self._click_sent_at = time.monotonic()
                     self._auto_battle_pending = True
                     self._auto_battle_stage = "auto"
-                    auto_battle_delay = random.uniform(0.08, 0.22)
+                    auto_battle_delay = random.uniform(0.04, 0.10)
                     self._auto_battle_due_at = self._click_sent_at + auto_battle_delay
                     self._auto_battle_deadline = self._auto_battle_due_at + 10.0
                     self.on_countdown(auto_battle_delay)
