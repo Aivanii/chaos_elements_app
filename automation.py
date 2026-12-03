@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import multiprocessing as mp
 import queue as queue_module
@@ -1253,7 +1254,7 @@ class GameScreenRecognizer:
 
 
         screen_width, screen_height = screenshot.size
-        image = screenshot.convert("RGB")
+        image = screenshot
         origin_x = origin_y = 0
         if region is not None:
             left, top, right, bottom = (int(value) for value in region)
@@ -1264,24 +1265,42 @@ class GameScreenRecognizer:
             origin_x, origin_y = left, top
             image = image.crop((left, top, right, bottom))
 
-        # Analyze only the active game area instead of enlarging the whole display.
-        scale = 1.15
-        working = image.resize(
-            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
-            Image.Resampling.BILINEAR,
-        )
-        working = ImageOps.grayscale(working)
+        # Convert to one channel before resizing; most buttons have large text,
+        # so the dedicated stages do not need the old 1.15x enlargement.
+        scales = {
+            "choices": 1.10,
+            "auto": 1.00,
+            "ok": 1.00,
+            "activate": 1.05,
+            "claim": 1.05,
+            "enter_battle": 1.00,
+        }
+        scale = scales.get(mode, 1.05)
+        working = image.convert("L")
+        if scale != 1.0:
+            working = working.resize(
+                (max(1, int(working.width * scale)),
+                 max(1, int(working.height * scale))),
+                Image.Resampling.BILINEAR,
+            )
 
+        # The game is normally played in Russian; only the OK stage also
+        # keeps English recognition because that button may be Latin "OK".
+        ocr_language = (
+            "rus+eng"
+            if mode == "ok" and "eng" in self._available_languages
+            else "rus"
+        )
         ocr_started = time.perf_counter()
         data = self._pytesseract.image_to_data(
             working,
-            lang="rus+eng" if "eng" in self._available_languages else "rus",
+            lang=ocr_language,
             config=(f"{self._tessdata_config} --oem 1 --psm {psm} -c preserve_interword_spaces=1").strip(),
             output_type=pytesseract.Output.DICT,
         )
         logging.debug(
-            "OCR mode=%s region=%s image=%sx%s elapsed_ms=%.1f",
-            mode, region, image.width, image.height,
+            "OCR mode=%s region=%s image=%sx%s scale=%.2f lang=%s elapsed_ms=%.1f",
+            mode, region, image.width, image.height, scale, ocr_language,
             (time.perf_counter() - ocr_started) * 1000.0,
         )
 
@@ -1418,7 +1437,8 @@ class GameScreenRecognizer:
         if self._cv2 is None or self._np is None:
             return ()
         cv2, np = self._cv2, self._np
-        rgb = np.asarray(screenshot.convert("RGB"))
+        rgb_image = screenshot if screenshot.mode == "RGB" else screenshot.convert("RGB")
+        rgb = np.asarray(rgb_image)
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
 
         mask = cv2.inRange(
@@ -2555,20 +2575,20 @@ class DungeonAutomation:
 
         if mac_display is not None:
             mac_display.move_to(
-                (x, y), duration=0.09,
+                (x, y), duration=0.06,
                 should_abort=lambda: self._paused.is_set() or self._stop.is_set(),
             )
             if self._paused.is_set() or self._stop.is_set():
                 return mac_display.position()
-            time.sleep(0.02)
+            time.sleep(0.01)
             actual_position = mac_display.position()
         else:
             if pyautogui is None:
                 raise RuntimeError("Модуль управления мышью недоступен")
             pyautogui.moveTo(
-                x, y, duration=0.09, tween=pyautogui.easeInOutQuad
+                x, y, duration=0.06, tween=pyautogui.easeInOutQuad
             )
-            time.sleep(0.02)
+            time.sleep(0.01)
             actual_position = tuple(pyautogui.position())
 
         delta = (abs(actual_position[0] - x), abs(actual_position[1] - y))
@@ -2596,6 +2616,8 @@ class DungeonAutomation:
 
         pyautogui = None
         mac_display = None
+        terminal_executor = None
+        terminal_future = None
         try:
             if sys.platform == "darwin":
 
@@ -2612,17 +2634,50 @@ class DungeonAutomation:
                 import pyautogui as _pyautogui
                 pyautogui = _pyautogui
                 pyautogui.FAILSAFE = True
-                pyautogui.PAUSE = 0.01
+                pyautogui.PAUSE = 0.005
                 screenshot = pyautogui.screenshot()
 
             last_ocr_warning = 0.0
             last_no_button_notice = 0.0
             last_claim_diagnostic = 0.0
             next_terminal_check = 0.0
+            terminal_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ChaosTerminalOCR"
+            )
             while not self._stop.is_set():
                 if self._paused.is_set():
                     self._stop.wait(0.04)
                     continue
+
+                if terminal_future is not None and terminal_future.done():
+                    try:
+                        terminal = terminal_future.result()
+                    except Exception:
+                        logging.exception("Background terminal-state OCR failed")
+                        terminal = None
+                    terminal_future = None
+                    if terminal is not None:
+                        terminal_kind, recognized_text, bounds = terminal
+                        self._paused.set()
+                        self._auto_battle_pending = False
+                        self._auto_battle_stage = None
+                        self._auto_battle_due_at = None
+                        self._auto_battle_deadline = None
+                        self._waiting_transition = False
+                        self._last_choice_signature = None
+                        self._click_sent_at = None
+                        if terminal_kind == "defeat":
+                            message = "Обнаружено «ПОРАЖЕНИЕ» • автоматизация остановлена"
+                        else:
+                            message = "Обнаружен красный статус «МЁРТВ» • автоматизация остановлена"
+                        logging.warning(
+                            "%s: OCR=%r bounds=%s; automation paused without clicking",
+                            message, recognized_text, bounds,
+                        )
+                        self.on_countdown(None)
+                        self.on_state("paused")
+                        self.on_status(message)
+                        continue
 
                 now = time.monotonic()
                 if self._auto_battle_pending:
@@ -2666,37 +2721,11 @@ class DungeonAutomation:
                         screen_size = tuple(pyautogui.size())
 
                     now = time.monotonic()
-                    if now >= next_terminal_check:
+                    if terminal_future is None and now >= next_terminal_check:
                         next_terminal_check = now + 0.90
-                        terminal_started = time.perf_counter()
-                        terminal = self.recognizer.detect_terminal_state(screenshot)
-                        logging.debug(
-                            "Terminal-state check elapsed_ms=%.1f detected=%s",
-                            (time.perf_counter() - terminal_started) * 1000.0,
-                            terminal[0] if terminal else "none",
+                        terminal_future = terminal_executor.submit(
+                            self.recognizer.detect_terminal_state, screenshot.copy()
                         )
-                        if terminal is not None:
-                            terminal_kind, recognized_text, bounds = terminal
-                            self._paused.set()
-                            self._auto_battle_pending = False
-                            self._auto_battle_stage = None
-                            self._auto_battle_due_at = None
-                            self._auto_battle_deadline = None
-                            self._waiting_transition = False
-                            self._last_choice_signature = None
-                            self._click_sent_at = None
-                            if terminal_kind == "defeat":
-                                message = "Обнаружено «ПОРАЖЕНИЕ» • автоматизация остановлена"
-                            else:
-                                message = "Обнаружен красный статус «МЁРТВ» • автоматизация остановлена"
-                            logging.warning(
-                                "%s: OCR=%r bounds=%s; automation paused without clicking",
-                                message, recognized_text, bounds,
-                            )
-                            self.on_countdown(None)
-                            self.on_state("paused")
-                            self.on_status(message)
-                            continue
 
                     detect_claim = (
                         self._auto_battle_pending
@@ -2771,7 +2800,7 @@ class DungeonAutomation:
                                 self.on_status(
                                     "«В бой!» обнаружена • проверяю свежий кадр"
                                 )
-                                if self._stop.wait(0.15) or self._paused.is_set():
+                                if self._stop.wait(0.08) or self._paused.is_set():
                                     continue
 
                                 if mac_display is not None:
@@ -2783,7 +2812,7 @@ class DungeonAutomation:
                                 result = self.recognizer.scan(screenshot, mode="enter_battle")
                                 if not result.enter_battle_buttons:
                                     logging.info(
-                                        "В бой! moved or disappeared during the 0.15-second settle; "
+                                        "В бой! moved or disappeared during the 0.08-second settle; "
                                         "waiting for a fresh detection"
                                     )
                                     self.on_status(
@@ -3130,7 +3159,7 @@ class DungeonAutomation:
                     self._click_sent_at = time.monotonic()
                     self._auto_battle_pending = True
                     self._auto_battle_stage = "auto"
-                    auto_battle_delay = random.uniform(0.04, 0.10)
+                    auto_battle_delay = random.uniform(0.02, 0.07)
                     self._auto_battle_due_at = self._click_sent_at + auto_battle_delay
                     self._auto_battle_deadline = self._auto_battle_due_at + 10.0
                     self.on_countdown(auto_battle_delay)
@@ -3152,6 +3181,8 @@ class DungeonAutomation:
         except Exception as exc:
             self._report_fatal(f"Не удалось запустить автоматизацию: {exc}")
         finally:
+            if terminal_executor is not None:
+                terminal_executor.shutdown(wait=False, cancel_futures=True)
             self._auto_battle_pending = False
             self._auto_battle_stage = None
             self._auto_battle_due_at = None
