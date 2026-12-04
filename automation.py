@@ -2935,6 +2935,41 @@ class DungeonAutomation:
 
                         if stage == "ok":
                             if result.ok_buttons:
+                                # Re-capture and re-detect the OK control immediately
+                                # before moving the mouse. This avoids clicking a stale
+                                # location when the result panel shifts or animates.
+                                if mac_display is not None:
+                                    screenshot = mac_display.capture()
+                                else:
+                                    assert pyautogui is not None
+                                    screenshot = pyautogui.screenshot()
+                                    screen_size = tuple(pyautogui.size())
+
+                                fresh_result = self.recognizer.scan(
+                                    screenshot, mode="ok"
+                                )
+                                if not fresh_result.ok_buttons:
+                                    logging.info(
+                                        "OK target was not present on the fresh frame; "
+                                        "discarding stale target and scanning again"
+                                    )
+                                    self.on_status(
+                                        "Проверяю новое положение кнопки «ОК»…"
+                                    )
+                                    continue
+
+                                result = fresh_result
+                                ok_button = result.ok_buttons[0]
+                                logging.info(
+                                    "Fresh OK target confirmed: bounds=(%s,%s,%s,%s) "
+                                    "center=%s green_candidates=%s",
+                                    ok_button.x, ok_button.y,
+                                    ok_button.width, ok_button.height,
+                                    ok_button.center,
+                                    [(m.x, m.y, m.width, m.height)
+                                     for m in result.green_button_candidates],
+                                )
+
                                 try:
                                     terminal = self.recognizer.detect_terminal_state(
                                         screenshot, strict=True
@@ -2966,8 +3001,7 @@ class DungeonAutomation:
                                     )
                                     continue
 
-                                ok_button = result.ok_buttons[0]
-                                self.on_status("Найдена кнопка «ОК»")
+                                self.on_status("Кнопка «ОК» подтверждена на свежем снимке")
                                 self._move_and_click(
                                     screenshot=screenshot,
                                     result=result,
@@ -3055,8 +3089,8 @@ class DungeonAutomation:
                                 if self._paused.is_set() or self._stop.is_set():
                                     continue
                                 self._auto_battle_stage = "claim"
-                                self._auto_battle_due_at = time.monotonic() + 1.0
-                                self._auto_battle_deadline = time.monotonic() + 31.0
+                                self._auto_battle_due_at = time.monotonic() + 2.0
+                                self._auto_battle_deadline = time.monotonic() + 32.0
                                 logging.info(
                                     "Activate clicked; waiting 1 second before the first Claim screenshot"
                                 )
@@ -3106,11 +3140,11 @@ class DungeonAutomation:
                                 self._last_choice_signature = None
                                 self._click_sent_at = None
                                 logging.info(
-                                    "Claim clicked; waiting 1 second before taking the next screenshot "
+                                    "Claim clicked; waiting 2 seconds before taking the next screenshot "
                                     "and searching for В бой!"
                                 )
                                 self.on_status(
-                                    "«Забрать» нажато • жду 1 секунду перед следующим действием"
+                                    "«Забрать» нажато • жду 2 секунды перед следующим действием"
                                 )
                                 continue
 
